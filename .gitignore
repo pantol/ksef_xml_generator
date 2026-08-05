@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+wyjscie/
+faktury_wyjscie/
+.pytest_cache/

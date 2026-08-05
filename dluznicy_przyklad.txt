@@ -1,0 +1,7 @@
+# Przykładowy plik dłużników dla generator_ksef.py
+# Format: NIP  albo  NIP;Nazwa   (jeden wpis na linię)
+# Puste linie i linie zaczynające się od # są pomijane.
+# Separatory "-" i spacje wewnątrz NIP są dozwolone.
+5265877635
+1111111111;Spółka Alfa Sp. z o.o.
+222-222-22-22 ; Beta S.A.

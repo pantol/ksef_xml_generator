@@ -1,0 +1,155 @@
+# Generator faktur testowych KSeF FA(3)
+
+Skrypt w Pythonie generujący dowolną liczbę faktur XML zgodnych **1:1 ze
+schematem FA(3)** (namespace `http://crd.gov.pl/wzor/2025/06/25/13775/`),
+gotowych do wrzucenia na SFTP, skąd konsumuje je system docelowy.
+
+Schemat oraz konwencje (numer KSeF, CRC-8) pochodzą z oficjalnych źródeł
+Ministerstwa Finansów / CIRF MF:
+
+- XSD: [CIRFMF/ksef-docs – schemat_FA(3)_v1-0E.xsd](https://github.com/CIRFMF/ksef-docs/blob/main/faktury/schemy/FA/schemat_FA%283%29_v1-0E.xsd)
+  (lokalna kopia w katalogu [schema/](schema/) wraz z importowanymi XSD,
+  dzięki czemu walidacja działa w pełni offline),
+- format numeru KSeF: [CIRFMF/ksef-docs – numer-ksef.md](https://github.com/CIRFMF/ksef-docs/blob/main/faktury/numer-ksef.md),
+- struktura faktury wzorowana na oficjalnym przykładzie z
+  [CIRFMF/ksef-client-csharp](https://github.com/CIRFMF/ksef-client-csharp/blob/main/KSeF.Client.Tests.Core/Templates/invoice-template-fa-3-with-custom-Subject3.xml).
+
+> **Uwaga:** jeden plik XML = jedna faktura. Tak definiuje to schemat FA(3) —
+> elementem głównym dokumentu jest pojedyncza `<Faktura>`. „Wiele faktur"
+> uzyskuje się liczbą plików (`--ilosc`), nie wieloma fakturami w jednym pliku.
+
+## Wymagania
+
+- Python 3.9+ — sam generator korzysta **wyłącznie z biblioteki standardowej**,
+- opcjonalnie `pip install lxml` — tylko do walidacji XSD (`--waliduj`,
+  `--tylko-waliduj`) i testów.
+
+## Szybki start
+
+Tryb interaktywny (kreator zapyta m.in. o rolę Podmiot3 i NIP-y):
+
+```bash
+python3 generator_ksef.py
+```
+
+10 000 faktur z faktorem jako Podmiot3, z walidacją po generacji:
+
+```bash
+python3 generator_ksef.py --ilosc 10000 --rola-podmiot3 1 --nip-podmiot3 3333333333 --waliduj
+```
+
+Faktury rozdzielone rotacyjnie pomiędzy dłużników z pliku:
+
+```bash
+python3 generator_ksef.py --ilosc 10000 --plik-dluznikow dluznicy_przyklad.txt
+```
+
+## Jak numerowane są faktury
+
+Prefiksem obu numeracji jest **data uruchomienia generatora** (RRRRMMDD),
+a licznik rośnie **o 1** dla każdej kolejnej faktury:
+
+| Co | Wzór | Przykład |
+|----|------|----------|
+| numer KSeF (= nazwa pliku) | `NIP-RRRRMMDD-HEX12-CRC` | `1111111111-20260805-734965000000-01` |
+| numer faktury (pole P_2) | `FV/RRRRMMDD/n` | `FV/20260805/1`, `FV/20260805/2`, … |
+
+Numer KSeF ma strukturę z oficjalnej dokumentacji: NIP sprzedawcy, data,
+12 znaków szesnastkowych (inkrementowana część techniczna) oraz suma CRC-8
+(wielomian `0x07`, wartość początkowa `0x00`, liczona z pierwszych 32 znaków).
+Wygenerowane numery przechodzą wzorzec `TNumerKSeF` wprost ze schematu FA(3).
+Start części technicznej pochodzi z czasu uruchomienia (unikalność między
+uruchomieniami); można go wymusić opcją `--start-hex`.
+
+## Plik dłużników (opcjonalny)
+
+Plik tekstowy, jeden wpis na linię: `NIP` albo `NIP;Nazwa`
+(puste linie i linie od `#` są pomijane, separatory `-`/spacje w NIP dozwolone):
+
+```
+# środowisko TEST-1
+5265877635
+1111111111;Spółka Alfa Sp. z o.o.
+222-222-22-22 ; Beta S.A.
+```
+
+Każda kolejna faktura dostaje **kolejny NIP z pliku (round-robin)** jako
+nabywcę/dłużnika (`Podmiot2`), więc system docelowy dopasuje faktury do bytów
+istniejących w danym środowisku. **Bez pliku** skrypt działa normalnie —
+wszystkie faktury dostają stałego nabywcę z `--nip-nabywcy` / `--nazwa-nabywcy`.
+
+NIP-y są sprawdzane wzorcem `etd:TNrNIP` ze schematu (niezgodne przerywają
+generację — takie pliki i tak odrzuciłby KSeF); błędna suma kontrolna NIP
+daje tylko ostrzeżenie.
+
+## Podmiot3 (faktor)
+
+Domyślnie każda faktura zawiera sekcję `Podmiot3` z rolą **1 = Faktor**
+i NIP-em z `--nip-podmiot3`. Kreator interaktywny pyta o rolę i NIP; z CLI:
+
+```bash
+python3 generator_ksef.py --rola-podmiot3 1 --nip-podmiot3 3333333333 --nazwa-podmiot3 "Mój Faktor S.A."
+```
+
+Role wg schematu FA(3): 1 Faktor, 2 Odbiorca, 3 Podmiot pierwotny,
+4 Dodatkowy nabywca, 5 Wystawca faktury, 6 Dokonujący płatności, 7/8 JST
+wystawca/odbiorca, 9/10 członek grupy VAT wystawca/odbiorca, 11 Pracownik.
+Sekcję można wyłączyć: `--bez-podmiot3`.
+
+Przy roli 1 (faktor) sekcja `Platnosc` zawiera `RachunekBankowyFaktora`
+z NRB o poprawnych cyfrach kontrolnych (mod 97).
+
+## Najważniejsze opcje
+
+| Opcja | Znaczenie (domyślnie) |
+|-------|------------------------|
+| `--ilosc N` | liczba faktur (10) |
+| `--katalog DIR` | katalog wyjściowy (`faktury_wyjsciowe`) |
+| `--nip-sprzedawcy` / `--nazwa-sprzedawcy` | Podmiot1 (`1111111111`) |
+| `--nip-nabywcy` / `--nazwa-nabywcy` | Podmiot2, gdy brak pliku dłużników (`2222222222`) |
+| `--plik-dluznikow PLIK` | NIP-y dłużników przydzielane rotacyjnie jako Podmiot2 |
+| `--rola-podmiot3 N` / `--nip-podmiot3` / `--bez-podmiot3` | Podmiot3 (rola 1 = Faktor) |
+| `--prefiks-numeru` | prefiks P_2 (`FV/RRRRMMDD/`) |
+| `--start-numer N` / `--start-hex HEX` | początki obu liczników (1 / pochodna czasu) |
+| `--data-wystawienia RRRR-MM-DD` | pole P_1 (dziś) |
+| `--netto KWOTA` / `--stawka-vat {5,8,23}` / `--linie N` | kwoty i pozycje (100.00 / 23 / 1) |
+| `--rozne-kwoty` | deterministycznie różnicuje kwoty między fakturami |
+| `--termin-platnosci-dni N` / `--bez-platnosci` | sekcja Platnosc (30 dni) |
+| `--waliduj [N]` | po generacji walidacja XSD wszystkich plików albo próbki N |
+| `--tylko-waliduj` | tylko walidacja istniejących plików w `--katalog` |
+| `--cicho` | bez komunikatów o postępie |
+
+Pełna lista: `python3 generator_ksef.py --help`.
+
+## Wydajność i poprawność
+
+- ok. **8 000+ faktur/s** (10 000 plików w ~1,2 s na macOS/APFS) — szablon XML
+  budowany raz, per faktura tylko podstawienia wartości,
+- kwoty liczone na `Decimal` (nigdy float): `P_13_x + P_14_x = P_15` zawsze
+  się zgadza, VAT zaokrąglany kupiecko (ROUND_HALF_UP),
+- wartości tekstowe (nazwy, numery) są escapowane XML-owo,
+- **walidacja offline**: `--waliduj` sprawdza pliki lokalną kopią oficjalnego
+  XSD (importy schematów rozwiązywane do plików w `schema/`, zero sieci),
+- 10 000 wygenerowanych plików przechodzi walidację w ~1,6 s.
+
+## Testy
+
+```bash
+python3 test_generator.py          # albo: python3 -m pytest test_generator.py -v
+```
+
+Testy pokrywają m.in.: wektor kontrolny CRC-8, zgodność numeru KSeF ze wzorcem
+`TNumerKSeF` ze schematu, inkrementację obu numeracji, wzorzec i sumę kontrolną
+NIP, cyfry kontrolne NRB, wczytywanie pliku dłużników (BOM, komentarze,
+separatory), round-robin dłużników, działanie **bez** pliku dłużników, sumy
+kwot na `Decimal`, escaping XML oraz walidację XSD wszystkich wariantów
+konfiguracji.
+
+## Struktura wygenerowanej faktury
+
+`Naglowek` (FA (3) / wariant 3) → `Podmiot1` (sprzedawca) → `Podmiot2`
+(nabywca/dłużnik, `JST=2`, `GV=2`) → `Podmiot3` (np. faktor, `Rola=1`) →
+`Fa` (`KodWaluty=PLN`, `P_1`, `P_2`, sumy `P_13_x`/`P_14_x`/`P_15`,
+`Adnotacje` z flagami negatywnymi, `RodzajFaktury=VAT`, pozycje `FaWiersz`,
+`Platnosc` z terminem, przelewem i rachunkiem) — kolejność elementów 1:1
+ze schematem.
