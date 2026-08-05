@@ -38,10 +38,11 @@ python3 generator_ksef.py
 python3 generator_ksef.py --ilosc 10000 --rola-podmiot3 1 --nip-podmiot3 3333333333 --waliduj
 ```
 
-Faktury rozdzielone rotacyjnie pomiędzy dłużników z pliku:
+Faktury rozdzielone rotacyjnie pomiędzy dłużników z pliku
+(format pliku — patrz sekcja [Plik dłużników](#plik-dłużników-opcjonalny)):
 
 ```bash
-python3 generator_ksef.py --ilosc 10000 --plik-dluznikow dluznicy_przyklad.txt
+python3 generator_ksef.py --ilosc 10000 --plik-dluznikow dluznicy.txt
 ```
 
 ## Jak numerowane są faktury
