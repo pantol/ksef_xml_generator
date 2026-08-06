@@ -11,6 +11,13 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
   element główny to pojedyncza <Faktura>),
 - numer KSeF oraz numer faktury inkrementowane o 1 dla każdej kolejnej
   faktury; prefiksem obu jest data generacji (RRRRMMDD),
+- unikalność numerów KSeF między uruchomieniami gwarantuje plik stanu
+  (domyślnie stan_numeracji_ksef.json obok skryptu): każde uruchomienie
+  najpierw rezerwuje w nim zakres liczników, więc kolejne uruchomienia
+  nigdy nie powtórzą wcześniej użytego numeru KSeF,
+- każda faktura dostaje w sekcji Fa trzy pola DodatkowyOpis:
+  KSeFReferenceNumber (numer KSeF faktury), InvoicingDate (data
+  wystawienia) i KSeFAcquisitionTimeStamp (moment przyjęcia w KSeF),
 - Podmiot3 w wybranej roli (domyślnie 1 = Faktor) z podanym NIP,
 - opcjonalnie plik z NIP-ami dłużników: każda faktura dostaje jako
   nabywcę (Podmiot2) kolejny NIP z pliku (round-robin), dzięki czemu
@@ -26,10 +33,13 @@ walidacja XSD: dodatkowo pakiet lxml).
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import random
 import re
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -101,6 +111,97 @@ def numer_ksef(nip: str, data_rrrrmmdd: str, licznik: int) -> str:
         raise ValueError("licznik części technicznej numeru KSeF poza zakresem 48 bitów")
     baza = f"{nip}-{data_rrrrmmdd}-{licznik:012X}"  # 32 znaki
     return f"{baza}-{crc8(baza.encode('ascii')):02X}"
+
+
+# ---------------------------------------------------------------------------
+# Plik stanu numeracji: gwarancja niepowtarzalnych numerów KSeF między
+# uruchomieniami. Przed generacją rezerwowany jest zakres liczników części
+# technicznej dla pary (NIP sprzedawcy, data) - rezerwacja zostaje w pliku
+# nawet po przerwanym uruchomieniu, więc licznik nigdy nie cofa się do
+# wartości już użytej.
+# ---------------------------------------------------------------------------
+
+PLIK_STANU_DOMYSLNY = Path(__file__).resolve().parent / "stan_numeracji_ksef.json"
+
+_MAKS_LICZNIK = 0xFFFFFFFFFFFF  # 48 bitów
+
+
+def _licznik_z_czasu() -> int:
+    """Wartość startowa pochodna czasu - zabezpieczenie na wypadek utraty pliku
+    stanu (kolizja możliwa tylko przy dwóch startach w tej samej sekundzie)."""
+    return (int(time.time()) & 0xFFFFFF) << 24
+
+
+@contextmanager
+def _blokada_pliku(sciezka: Path):
+    """Wyłączna blokada międzyprocesowa (fcntl); na platformach bez fcntl
+    rezerwacja działa bez blokady (jednoczesne uruchomienia na własne ryzyko)."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    with open(sciezka, "w") as uchwyt:
+        fcntl.flock(uchwyt, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(uchwyt, fcntl.LOCK_UN)
+
+
+def _wczytaj_stan(plik: Path) -> dict[str, int]:
+    if not plik.exists():
+        return {}
+    try:
+        dane = json.loads(plik.read_text(encoding="utf-8"))
+        if not isinstance(dane, dict):
+            raise ValueError("oczekiwano obiektu JSON")
+    except (ValueError, OSError) as exc:
+        print(f"UWAGA: nie można odczytać pliku stanu {plik} ({exc}) - "
+              "numeracja ruszy od wartości pochodnej czasu.", file=sys.stderr)
+        return {}
+    return {klucz: wartosc for klucz, wartosc in dane.items()
+            if isinstance(klucz, str) and isinstance(wartosc, int)
+            and 0 <= wartosc <= _MAKS_LICZNIK + 1}
+
+
+def _zapisz_stan(plik: Path, stan: dict[str, int]) -> None:
+    tymczasowy = plik.with_name(plik.name + ".tmp")
+    tymczasowy.write_text(json.dumps(stan, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tymczasowy, plik)
+
+
+def zarezerwuj_zakres_ksef(plik_stanu: Path, nip: str, data_rrrrmmdd: str,
+                           ilosc: int, start_zadany: int | None) -> int:
+    """Rezerwuje w pliku stanu `ilosc` kolejnych liczników numeru KSeF i zwraca
+    pierwszy z nich.
+
+    Bez jawnego startu licznik to max(wartość z pliku stanu, pochodna czasu),
+    więc numery nie powtórzą się między uruchomieniami ani po skasowaniu pliku
+    stanu. Jawny `start_zadany` (--start-hex) jest honorowany jako tryb
+    odtwarzalny, ale omija gwarancję unikalności - wtedy tylko ostrzegamy.
+    """
+    plik_stanu.parent.mkdir(parents=True, exist_ok=True)
+    klucz = f"{nip}-{data_rrrrmmdd}"
+    with _blokada_pliku(plik_stanu.with_name(plik_stanu.name + ".lock")):
+        stan = _wczytaj_stan(plik_stanu)
+        zajete_do = stan.get(klucz, 0)
+        if start_zadany is None:
+            start = max(zajete_do, _licznik_z_czasu())
+        else:
+            start = start_zadany
+            if start < zajete_do:
+                print(f"UWAGA: --start-hex {start:X} wchodzi w zakres liczników już "
+                      f"zarezerwowanych dla {klucz} (do {zajete_do - 1:X}) - "
+                      "numery KSeF mogą się powtórzyć.", file=sys.stderr)
+        if start + ilosc - 1 > _MAKS_LICZNIK:
+            raise SystemExit("Licznik numeru KSeF przekroczyłby 48 bitów - podaj mniejszy --start-hex.")
+        stan[klucz] = max(zajete_do, start + ilosc)
+        # numer KSeF zawsze nosi datę generacji, więc wpisy ze starszych dat
+        # nigdy już nie będą potrzebne
+        stan = {k: v for k, v in stan.items() if k.rsplit("-", 1)[-1] >= data_rrrrmmdd}
+        _zapisz_stan(plik_stanu, stan)
+    return start
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +306,8 @@ class Konfiguracja:
     adres_podmiot3: str = "ul. Faktoringowa 3, 00-003 Poznań"
     prefiks_numeru: str = ""          # pusty -> FV/RRRRMMDD/
     start_numer: int = 1
-    start_hex: int | None = None      # None -> pochodna czasu uruchomienia
+    start_hex: int | None = None      # None -> rezerwacja z pliku stanu (unikalne numery)
+    plik_stanu: Path | None = None    # None -> PLIK_STANU_DOMYSLNY
     data_wystawienia: str = ""        # P_1, RRRR-MM-DD; puste -> dziś
     netto: Decimal = Decimal("100.00")
     stawka_vat: str = "23"
@@ -317,7 +419,8 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
     """Zwraca (szablon_faktury, szablon_wiersza).
 
     Pola zmienne per faktura: %(nip_nabywcy)s, %(nazwa_nabywcy)s, %(p2)s,
-    %(p13)s, %(p14)s, %(p15)s, %(termin)s, %(wiersze)s.
+    %(p13)s, %(p14)s, %(p15)s, %(termin)s, %(wiersze)s, %(nr_ksef)s,
+    %(opis_data_wystawienia)s, %(opis_czas_przyjecia)s.
     Pola zmienne per wiersz: %(nr)s, %(netto)s.
     """
     p13_el, p14_el = STAWKI_VAT[cfg.stawka_vat]
@@ -390,6 +493,18 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
       </PMarzy>
     </Adnotacje>
     <RodzajFaktury>VAT</RodzajFaktury>
+    <DodatkowyOpis>
+      <Klucz>KSeFReferenceNumber</Klucz>
+      <Wartosc>%(nr_ksef)s</Wartosc>
+    </DodatkowyOpis>
+    <DodatkowyOpis>
+      <Klucz>InvoicingDate</Klucz>
+      <Wartosc>%(opis_data_wystawienia)s</Wartosc>
+    </DodatkowyOpis>
+    <DodatkowyOpis>
+      <Klucz>KSeFAcquisitionTimeStamp</Klucz>
+      <Wartosc>%(opis_czas_przyjecia)s</Wartosc>
+    </DodatkowyOpis>
 %(wiersze)s\
 {_blok_platnosc(cfg)}\
   </Fa>
@@ -414,6 +529,7 @@ class WynikGeneracji:
     pierwszy_numer_faktury: str
     ostatni_numer_faktury: str
     czas_s: float
+    plik_stanu: Path
 
 
 def generuj(cfg: Konfiguracja) -> WynikGeneracji:
@@ -432,12 +548,12 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
         )
     termin = data_terminu.isoformat()
     prefiks = cfg.prefiks_numeru or f"FV/{data_gen}/"
+    opis_data_wystawienia = date.fromisoformat(p1).strftime("%d.%m.%Y") + " 00:00:00"
+    opis_czas_przyjecia = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
 
-    start_hex = cfg.start_hex
-    if start_hex is None:
-        start_hex = (int(time.time()) & 0xFFFFFF) << 24
-    if start_hex + cfg.ilosc - 1 > 0xFFFFFFFFFFFF:
-        raise SystemExit("Licznik numeru KSeF przekroczyłby 48 bitów - podaj mniejszy --start-hex.")
+    plik_stanu = cfg.plik_stanu or PLIK_STANU_DOMYSLNY
+    start_hex = zarezerwuj_zakres_ksef(
+        plik_stanu, cfg.nip_sprzedawcy, data_gen, cfg.ilosc, cfg.start_hex)
 
     szablon, szablon_wiersza = zbuduj_szablony(cfg, data_wytworzenia)
 
@@ -501,6 +617,9 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
             "p15": brutto,
             "termin": termin,
             "wiersze": wiersze_xml(netto_linii),
+            "nr_ksef": nr_ksef,
+            "opis_data_wystawienia": opis_data_wystawienia,
+            "opis_czas_przyjecia": opis_czas_przyjecia,
         }
 
         with open(katalog / f"{nr_ksef}.xml", "w", encoding="utf-8", newline="\n") as plik:
@@ -523,6 +642,7 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
         pierwszy_numer_faktury=pierwszy_nr,
         ostatni_numer_faktury=ostatni_nr,
         czas_s=czas,
+        plik_stanu=plik_stanu,
     )
 
 
@@ -669,7 +789,11 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     p.add_argument("--start-numer", type=int, default=1, help="początkowy numer sekwencji faktur")
     p.add_argument("--start-hex", default=None,
                    help="początkowa wartość (hex) części technicznej numeru KSeF; "
-                        "domyślnie pochodna czasu uruchomienia")
+                        "domyślnie rezerwacja z pliku stanu gwarantująca unikalne numery "
+                        "(jawna wartość omija tę gwarancję)")
+    p.add_argument("--plik-stanu", type=Path, default=None,
+                   help="plik stanu numeracji KSeF zapewniający niepowtarzalne numery "
+                        "między uruchomieniami (domyślnie stan_numeracji_ksef.json obok skryptu)")
     p.add_argument("--data-wystawienia", default="", help="data wystawienia P_1 (RRRR-MM-DD, domyślnie dziś)")
     p.add_argument("--netto", default="100.00", help="kwota netto pojedynczej linii (domyślnie 100.00)")
     p.add_argument("--stawka-vat", default="23", choices=sorted(STAWKI_VAT), help="stawka VAT")
@@ -730,6 +854,7 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         prefiks_numeru=args.prefiks_numeru,
         start_numer=args.start_numer,
         start_hex=start_hex,
+        plik_stanu=args.plik_stanu,
         data_wystawienia=args.data_wystawienia,
         netto=netto,
         stawka_vat=args.stawka_vat,
@@ -765,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nWygenerowano {wynik.ilosc} faktur w katalogu: {wynik.katalog}")
     print(f"  numery KSeF:    {wynik.pierwszy_numer_ksef}  ...  {wynik.ostatni_numer_ksef}")
     print(f"  numery faktur:  {wynik.pierwszy_numer_faktury}  ...  {wynik.ostatni_numer_faktury}")
+    print(f"  plik stanu numeracji KSeF: {wynik.plik_stanu}")
     print(f"  czas: {wynik.czas_s:.2f} s ({wynik.ilosc / wynik.czas_s:.0f} faktur/s)")
     if cfg.dluznicy:
         print(f"  nabywcy (dłużnicy): {len(cfg.dluznicy)} NIP-ów przypisywanych rotacyjnie")

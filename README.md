@@ -59,8 +59,44 @@ Numer KSeF ma strukturę z oficjalnej dokumentacji: NIP sprzedawcy, data,
 12 znaków szesnastkowych (inkrementowana część techniczna) oraz suma CRC-8
 (wielomian `0x07`, wartość początkowa `0x00`, liczona z pierwszych 32 znaków).
 Wygenerowane numery przechodzą wzorzec `TNumerKSeF` wprost ze schematu FA(3).
-Start części technicznej pochodzi z czasu uruchomienia (unikalność między
-uruchomieniami); można go wymusić opcją `--start-hex`.
+
+### Gwarancja unikalności numerów KSeF
+
+Numery KSeF **nigdy się nie powtarzają między uruchomieniami**. Przed
+generacją skrypt rezerwuje zakres liczników w pliku stanu (domyślnie
+`stan_numeracji_ksef.json` obok skryptu, do zmiany opcją `--plik-stanu`),
+osobno dla każdej pary (NIP sprzedawcy, data). Rezerwacja zostaje w pliku
+nawet po przerwanym uruchomieniu, a jednoczesne uruchomienia są
+serializowane blokadą pliku, więc licznik nigdy nie wraca do użytej
+wartości. Po skasowaniu pliku stanu numeracja rusza od wartości pochodnej
+czasu (kolizja możliwa tylko przy dwóch startach w tej samej sekundzie).
+Jawny `--start-hex` jest honorowany jako tryb odtwarzalny, ale **omija tę
+gwarancję** — przy wejściu w zarezerwowany zakres skrypt tylko ostrzega.
+
+## Sekcja DodatkowyOpis
+
+Każda faktura zawiera w sekcji `Fa` trzy pola `DodatkowyOpis`
+(klucz–wartość), z których system docelowy odczytuje numer KSeF:
+
+```xml
+<DodatkowyOpis>
+  <Klucz>KSeFReferenceNumber</Klucz>
+  <Wartosc>1111111111-20260806-742B01000000-C4</Wartosc>
+</DodatkowyOpis>
+<DodatkowyOpis>
+  <Klucz>InvoicingDate</Klucz>
+  <Wartosc>06.08.2026 00:00:00</Wartosc>
+</DodatkowyOpis>
+<DodatkowyOpis>
+  <Klucz>KSeFAcquisitionTimeStamp</Klucz>
+  <Wartosc>06.08.2026 08:34:41</Wartosc>
+</DodatkowyOpis>
+```
+
+- `KSeFReferenceNumber` — numer KSeF faktury, identyczny z nazwą pliku,
+- `InvoicingDate` — data wystawienia (pole P_1) z godziną `00:00:00`,
+- `KSeFAcquisitionTimeStamp` — moment przyjęcia w KSeF (czas generacji),
+  format `DD.MM.RRRR GG:MM:SS`.
 
 ## Plik dłużników (opcjonalny)
 
@@ -111,7 +147,8 @@ z NRB o poprawnych cyfrach kontrolnych (mod 97).
 | `--plik-dluznikow PLIK` | NIP-y dłużników przydzielane rotacyjnie jako Podmiot2 |
 | `--rola-podmiot3 N` / `--nip-podmiot3` / `--bez-podmiot3` | Podmiot3 (rola 1 = Faktor) |
 | `--prefiks-numeru` | prefiks P_2 (`FV/RRRRMMDD/`) |
-| `--start-numer N` / `--start-hex HEX` | początki obu liczników (1 / pochodna czasu) |
+| `--start-numer N` / `--start-hex HEX` | początki obu liczników (1 / rezerwacja z pliku stanu) |
+| `--plik-stanu PLIK` | plik stanu numeracji KSeF (`stan_numeracji_ksef.json` obok skryptu) |
 | `--data-wystawienia RRRR-MM-DD` | pole P_1 (dziś) |
 | `--netto KWOTA` / `--stawka-vat {5,8,23}` / `--linie N` | kwoty i pozycje (100.00 / 23 / 1) |
 | `--rozne-kwoty` | deterministycznie różnicuje kwoty między fakturami |
@@ -143,14 +180,18 @@ Testy pokrywają m.in.: wektor kontrolny CRC-8, zgodność numeru KSeF ze wzorce
 `TNumerKSeF` ze schematu, inkrementację obu numeracji, wzorzec i sumę kontrolną
 NIP, cyfry kontrolne NRB, wczytywanie pliku dłużników (BOM, komentarze,
 separatory), round-robin dłużników, działanie **bez** pliku dłużników, sumy
-kwot na `Decimal`, escaping XML oraz walidację XSD wszystkich wariantów
-konfiguracji.
+kwot na `Decimal`, escaping XML, walidację XSD wszystkich wariantów
+konfiguracji, trzy pola `DodatkowyOpis` (w tym zgodność `KSeFReferenceNumber`
+z nazwą pliku) oraz unikalność numerów KSeF między uruchomieniami
+(rezerwacje w pliku stanu, odporność na uszkodzony plik stanu, czyszczenie
+wpisów ze starych dat).
 
 ## Struktura wygenerowanej faktury
 
 `Naglowek` (FA (3) / wariant 3) → `Podmiot1` (sprzedawca) → `Podmiot2`
 (nabywca/dłużnik, `JST=2`, `GV=2`) → `Podmiot3` (np. faktor, `Rola=1`) →
 `Fa` (`KodWaluty=PLN`, `P_1`, `P_2`, sumy `P_13_x`/`P_14_x`/`P_15`,
-`Adnotacje` z flagami negatywnymi, `RodzajFaktury=VAT`, pozycje `FaWiersz`,
+`Adnotacje` z flagami negatywnymi, `RodzajFaktury=VAT`, trzy pola
+`DodatkowyOpis` z numerem KSeF i znacznikami czasu, pozycje `FaWiersz`,
 `Platnosc` z terminem, przelewem i rachunkiem) — kolejność elementów 1:1
 ze schematem.

@@ -2,4 +2,8 @@ __pycache__/
 *.pyc
 wyjscie/
 faktury_wyjscie/
+faktury_wyjsciowe/
 .pytest_cache/
+stan_numeracji_ksef.json
+stan_numeracji_ksef.json.lock
+stan_numeracji_ksef.json.tmp

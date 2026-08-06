@@ -21,6 +21,7 @@ from generator_ksef import (
     numer_ksef,
     waliduj_pliki,
     wczytaj_dluznikow,
+    zarezerwuj_zakres_ksef,
 )
 
 import random
@@ -123,6 +124,7 @@ class TestDluznicy(unittest.TestCase):
 
 
 def _generuj(tmp: str, **zmiany) -> tuple:
+    zmiany.setdefault("plik_stanu", Path(tmp) / "stan.json")
     cfg = Konfiguracja(katalog=Path(tmp) / "wyjscie", cicho=True, **zmiany)
     wynik = generuj(cfg)
     pliki = sorted((Path(tmp) / "wyjscie").glob("*.xml"))
@@ -173,6 +175,7 @@ class TestGeneracja(unittest.TestCase):
             cfg = Konfiguracja(
                 katalog=Path(tmp) / "wyjscie", cicho=True, ilosc=5,
                 dluznicy=wczytaj_dluznikow(plik), start_hex=0x200, start_numer=1,
+                plik_stanu=Path(tmp) / "stan.json",
             )
             generuj(cfg)
             nipy = []
@@ -294,8 +297,97 @@ class TestGeneracja(unittest.TestCase):
         cfg = konfiguracja_z_argumentow(args)
         with TemporaryDirectory() as tmp:
             cfg.katalog = Path(tmp) / "wyjscie"
+            cfg.plik_stanu = Path(tmp) / "stan.json"
             with self.assertRaises(SystemExit):
                 generuj(cfg)
+
+
+class TestDodatkowyOpis(unittest.TestCase):
+    def test_trzy_pola_w_kazdej_fakturze(self):
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=3, data_wystawienia="2026-07-29")
+            for plik in pliki:
+                drzewo = ET.parse(plik)
+                opisy = drzewo.findall("fa:Fa/fa:DodatkowyOpis", namespaces=NS)
+                self.assertEqual(len(opisy), 3, plik.name)
+                pary = {o.findtext("fa:Klucz", namespaces=NS): o.findtext("fa:Wartosc", namespaces=NS)
+                        for o in opisy}
+                # numer KSeF w opisie identyczny z numerem faktury (nazwą pliku)
+                self.assertEqual(pary["KSeFReferenceNumber"], plik.stem)
+                self.assertIsNotNone(WZORZEC_NUMERU_KSEF.match(pary["KSeFReferenceNumber"]))
+                self.assertEqual(pary["InvoicingDate"], "29.07.2026 00:00:00")
+                self.assertRegex(pary["KSeFAcquisitionTimeStamp"],
+                                 r"\A\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\Z")
+
+    def test_numery_w_opisach_unikalne(self):
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=5)
+            numery = {
+                ET.parse(p).findtext("fa:Fa/fa:DodatkowyOpis/fa:Wartosc", namespaces=NS)
+                for p in pliki
+            }
+            self.assertEqual(len(numery), 5)
+
+
+class TestUnikalnoscNumerowKsef(unittest.TestCase):
+    def test_dwa_uruchomienia_bez_start_hex_rozlaczne(self):
+        """Domyślny tryb: kolejne uruchomienia nigdy nie powtarzają numeru KSeF."""
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            for katalog in ("a", "b"):
+                generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
+                                     ilosc=5, plik_stanu=stan))
+            a = {p.stem for p in (Path(tmp) / "a").glob("*.xml")}
+            b = {p.stem for p in (Path(tmp) / "b").glob("*.xml")}
+            self.assertEqual(len(a), 5)
+            self.assertEqual(len(b), 5)
+            self.assertEqual(a & b, set())
+
+    def test_rezerwacja_zakresow(self):
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            s1 = zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 10, None)
+            s2 = zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 10, None)
+            self.assertGreaterEqual(s2, s1 + 10)
+
+    def test_jawny_start_hex_honorowany_i_zapisywany(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            start = zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 3, 0x100)
+            self.assertEqual(start, 0x100)
+            zapis = json.loads(stan.read_text(encoding="utf-8"))
+            self.assertEqual(zapis["1111111111-20260806"], 0x103)
+
+    def test_uszkodzony_plik_stanu_nie_przerywa(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            stan.write_text("to nie jest json", encoding="utf-8")
+            _, wynik, pliki = _generuj(tmp, ilosc=2, plik_stanu=stan)
+            self.assertEqual(len(pliki), 2)
+            # plik stanu odbudowany jako poprawny JSON
+            self.assertIsInstance(json.loads(stan.read_text(encoding="utf-8")), dict)
+
+    def test_czyszczenie_wpisow_ze_starych_dat(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            stan.write_text(json.dumps({"1111111111-20200101": 5,
+                                        "2222222222-20990101": 7}), encoding="utf-8")
+            zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 1, None)
+            zapis = json.loads(stan.read_text(encoding="utf-8"))
+            self.assertNotIn("1111111111-20200101", zapis)   # przeszłość - usunięta
+            self.assertIn("2222222222-20990101", zapis)      # przyszłość - zachowana
+            self.assertIn("1111111111-20260806", zapis)
+
+    def test_przekroczenie_48_bitow(self):
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            with self.assertRaises(SystemExit):
+                zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 2, 0xFFFFFFFFFFFF)
 
 
 if __name__ == "__main__":
