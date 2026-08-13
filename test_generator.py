@@ -431,6 +431,40 @@ class TestSprzedawcy(unittest.TestCase):
             self.assertEqual(cfg.sprzedawcy[0].nazwa, "Alfa")
             self.assertEqual(cfg.sprzedawcy[1].nazwa, "Sprzedawca NIP 1111111111")
 
+    def test_oba_pliki_pokrywaja_wszystkie_kombinacje(self):
+        """Plik sprzedawców + plik dłużników: każda para występuje równo często."""
+        import xml.etree.ElementTree as ET
+        from collections import Counter
+        sprzedawcy = [Dluznik("5265877635", "A"), Dluznik("1111111111", "B")]
+        dluznicy = [Dluznik("2222222222", "X"), Dluznik("3333333333", "Y"),
+                    Dluznik("7771234565", "Z")]
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=12, sprzedawcy=sprzedawcy,
+                                   dluznicy=dluznicy, start_hex=0x600)
+            pary = Counter()
+            for xml_plik in pliki:
+                drzewo = ET.parse(xml_plik)
+                nip_s = drzewo.findtext("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP", namespaces=NS)
+                nip_n = drzewo.findtext("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:NIP", namespaces=NS)
+                pary[(nip_s, nip_n)] += 1
+            # 2 x 3 = 6 kombinacji, każda dokładnie 2 razy przy 12 fakturach
+            self.assertEqual(len(pary), 6)
+            self.assertEqual(set(pary.values()), {2})
+
+    def test_oba_pliki_numer_ksef_per_sprzedawca_unikalny(self):
+        """Tryb kombinacji: liczniki KSeF per NIP sprzedawcy liczą się poprawnie."""
+        sprzedawcy = [Dluznik("5265877635", "A"), Dluznik("1111111111", "B")]
+        dluznicy = [Dluznik("2222222222", "X"), Dluznik("3333333333", "Y")]
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=7, sprzedawcy=sprzedawcy,
+                                   dluznicy=dluznicy, start_hex=0x700)
+            liczniki = {"5265877635": [], "1111111111": []}
+            for p in pliki:
+                liczniki[p.stem[:10]].append(int(p.stem[20:32], 16))
+            # sprzedawca A: indeksy 0..3 (i//2 % 2 == 0), sprzedawca B: 4..6
+            self.assertEqual(sorted(liczniki["5265877635"]), [0x700, 0x701, 0x702, 0x703])
+            self.assertEqual(sorted(liczniki["1111111111"]), [0x700, 0x701, 0x702])
+
 
 class TestDodatkowyOpis(unittest.TestCase):
     def test_trzy_pola_w_kazdej_fakturze(self):

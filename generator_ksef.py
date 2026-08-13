@@ -22,7 +22,9 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
 - opcjonalnie plik z NIP-ami sprzedawców: każda faktura dostaje jako
   sprzedawcę (Podmiot1) kolejny NIP z pliku (round-robin), a numer KSeF
   faktury zaczyna się od NIP-u jej sprzedawcy (liczniki numerów KSeF
-  rezerwowane osobno dla każdego NIP-u),
+  rezerwowane osobno dla każdego NIP-u); gdy podany jest też plik
+  dłużników, pary (sprzedawca, nabywca) pokrywają iloczyn kartezjański
+  obu list - każda kombinacja występuje równo często,
 - opcjonalnie plik z NIP-ami dłużników: każda faktura dostaje jako
   nabywcę (Podmiot2) kolejny NIP z pliku (round-robin), dzięki czemu
   system docelowy dopasuje faktury do istniejących w środowisku bytów,
@@ -597,11 +599,23 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     # (powtórzone NIP-y w pliku sumują się w jedną rezerwację)
     sprzedawcy = cfg.sprzedawcy
     ilu_sprzedawcow = len(sprzedawcy)
+    dluznicy = cfg.dluznicy
+    ilu_dluznikow = len(dluznicy)
+    # przy obu plikach pary (sprzedawca, nabywca) pokrywają iloczyn
+    # kartezjański: nabywca = dluznicy[i % D], sprzedawca = sprzedawcy[(i // D) % S],
+    # więc każda kombinacja występuje równo często
+    wszystkie_kombinacje = bool(ilu_sprzedawcow and ilu_dluznikow)
     if ilu_sprzedawcow:
+        if wszystkie_kombinacje:
+            pelne, reszta = divmod(cfg.ilosc, ilu_sprzedawcow * ilu_dluznikow)
+            liczby = [pelne * ilu_dluznikow + min(max(reszta - k * ilu_dluznikow, 0), ilu_dluznikow)
+                      for k in range(ilu_sprzedawcow)]
+        else:
+            liczby = [(cfg.ilosc - k + ilu_sprzedawcow - 1) // ilu_sprzedawcow
+                      for k in range(ilu_sprzedawcow)]
         ile_na_nip: dict[str, int] = {}
         for k, sprzedawca in enumerate(sprzedawcy):
-            ile_na_nip[sprzedawca.nip] = ile_na_nip.get(sprzedawca.nip, 0) + (
-                cfg.ilosc - k + ilu_sprzedawcow - 1) // ilu_sprzedawcow
+            ile_na_nip[sprzedawca.nip] = ile_na_nip.get(sprzedawca.nip, 0) + liczby[k]
         liczniki_ksef = {
             nip: zarezerwuj_zakres_ksef(plik_stanu, nip, data_gen, ile, cfg.start_hex)
             for nip, ile in ile_na_nip.items()
@@ -614,9 +628,6 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
 
     stawka = Decimal(cfg.stawka_vat) / 100
     cfg.katalog.mkdir(parents=True, exist_ok=True)
-
-    dluznicy = cfg.dluznicy
-    ilu_dluznikow = len(dluznicy)
 
     # wartości stałe, gdy brak plików sprzedawców/dłużników
     nip_sprz = escape(cfg.nip_sprzedawcy)
@@ -660,7 +671,10 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
 
     for i in range(cfg.ilosc):
         if ilu_sprzedawcow:
-            sprzedawca = sprzedawcy[i % ilu_sprzedawcow]
+            if wszystkie_kombinacje:
+                sprzedawca = sprzedawcy[(i // ilu_dluznikow) % ilu_sprzedawcow]
+            else:
+                sprzedawca = sprzedawcy[i % ilu_sprzedawcow]
             nip_sprzedawcy_biezacy = sprzedawca.nip
             pola_sprzedawcy = (escape(sprzedawca.nip), escape(sprzedawca.nazwa))
         else:

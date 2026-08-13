@@ -108,6 +108,12 @@ rezerwowane w pliku stanu **osobno dla każdego NIP-u sprzedawcy** —
 unikalność numerów między uruchomieniami jest zachowana. Bez pliku sprzedawcą
 jest stały `--nip-sprzedawcy` / `--nazwa-sprzedawcy`.
 
+Przy podanych **obu plikach** (sprzedawców i dłużników) pary
+(sprzedawca, nabywca) pokrywają **iloczyn kartezjański** obu list: nabywca
+zmienia się co fakturę, sprzedawca co pełny cykl nabywców, więc każda
+kombinacja występuje równo często (np. 10 sprzedawców × 20 dłużników = 200
+par; przy `--ilosc 5000` każda para dostanie dokładnie 25 faktur).
+
 ## Plik dłużników (opcjonalny)
 
 Plik tekstowy, jeden wpis na linię: `NIP` albo `NIP;Nazwa`
