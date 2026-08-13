@@ -98,6 +98,16 @@ Każda faktura zawiera w sekcji `Fa` trzy pola `DodatkowyOpis`
 - `KSeFAcquisitionTimeStamp` — moment przyjęcia w KSeF (czas generacji),
   format `DD.MM.RRRR GG:MM:SS`.
 
+## Plik sprzedawców (opcjonalny)
+
+Opcja `--plik-sprzedawcow` przyjmuje plik w **tym samym formacie co plik
+dłużników** (`NIP` albo `NIP;Nazwa` na linię). Każda kolejna faktura dostaje
+kolejny NIP z pliku (round-robin) jako sprzedawcę (`Podmiot1`). Numer KSeF
+faktury zaczyna się od NIP-u jej sprzedawcy, więc liczniki numeracji KSeF są
+rezerwowane w pliku stanu **osobno dla każdego NIP-u sprzedawcy** —
+unikalność numerów między uruchomieniami jest zachowana. Bez pliku sprzedawcą
+jest stały `--nip-sprzedawcy` / `--nazwa-sprzedawcy`.
+
 ## Plik dłużników (opcjonalny)
 
 Plik tekstowy, jeden wpis na linię: `NIP` albo `NIP;Nazwa`
@@ -136,6 +146,27 @@ Sekcję można wyłączyć: `--bez-podmiot3`.
 Przy roli 1 (faktor) sekcja `Platnosc` zawiera `RachunekBankowyFaktora`
 z NRB o poprawnych cyfrach kontrolnych (mod 97).
 
+## Waluta obca
+
+Domyślną walutą faktury jest PLN. Fakturę w walucie obcej generują opcje
+`--waluta` (kod ISO 4217) i `--kurs-waluty` (kurs do przeliczenia podatku
+VAT na PLN, wymagany dla waluty obcej, maks. 6 miejsc po przecinku):
+
+```bash
+python3 generator_ksef.py --ilosc 100 --waluta EUR --kurs-waluty 4.3215
+```
+
+Zgodnie ze schematem FA(3) faktura walutowa zawiera wtedy dodatkowo:
+
+- `Fa/KodWaluty` — kod waluty (np. `EUR`),
+- `FaWiersz/KursWaluty` — kurs stosowany do wyliczenia kwoty podatku
+  (dział VI ustawy o VAT) na każdej pozycji,
+- `Fa/P_14_1W` / `P_14_2W` / `P_14_3W` — **naliczenie podatku VAT w PLN**:
+  kwota podatku z pola `P_14_x` przeliczona na złote podanym kursem
+  (art. 106e ust. 11 ustawy), dla stawki 23/8/5 odpowiednio.
+
+Kwoty `P_13_x`, `P_14_x` i `P_15` pozostają w walucie faktury.
+
 ## Najważniejsze opcje
 
 | Opcja | Znaczenie (domyślnie) |
@@ -143,6 +174,7 @@ z NRB o poprawnych cyfrach kontrolnych (mod 97).
 | `--ilosc N` | liczba faktur (10) |
 | `--katalog DIR` | katalog wyjściowy (`faktury_wyjsciowe`) |
 | `--nip-sprzedawcy` / `--nazwa-sprzedawcy` | Podmiot1 (`1111111111`) |
+| `--plik-sprzedawcow PLIK` | NIP-y sprzedawców przydzielane rotacyjnie jako Podmiot1 (numer KSeF per NIP) |
 | `--nip-nabywcy` / `--nazwa-nabywcy` | Podmiot2, gdy brak pliku dłużników (`2222222222`) |
 | `--plik-dluznikow PLIK` | NIP-y dłużników przydzielane rotacyjnie jako Podmiot2 |
 | `--rola-podmiot3 N` / `--nip-podmiot3` / `--bez-podmiot3` | Podmiot3 (rola 1 = Faktor) |
@@ -151,6 +183,7 @@ z NRB o poprawnych cyfrach kontrolnych (mod 97).
 | `--plik-stanu PLIK` | plik stanu numeracji KSeF (`stan_numeracji_ksef.json` obok skryptu) |
 | `--data-wystawienia RRRR-MM-DD` | pole P_1 (dziś) |
 | `--netto KWOTA` / `--stawka-vat {5,8,23}` / `--linie N` | kwoty i pozycje (100.00 / 23 / 1) |
+| `--waluta ISO` / `--kurs-waluty KURS` | faktura w walucie obcej (PLN / wymagany dla waluty obcej) |
 | `--rozne-kwoty` | deterministycznie różnicuje kwoty między fakturami |
 | `--termin-platnosci-dni N` / `--bez-platnosci` | sekcja Platnosc (30 dni) |
 | `--waliduj [N]` | po generacji walidacja XSD wszystkich plików albo próbki N |
@@ -190,8 +223,9 @@ wpisów ze starych dat).
 
 `Naglowek` (FA (3) / wariant 3) → `Podmiot1` (sprzedawca) → `Podmiot2`
 (nabywca/dłużnik, `JST=2`, `GV=2`) → `Podmiot3` (np. faktor, `Rola=1`) →
-`Fa` (`KodWaluty=PLN`, `P_1`, `P_2`, sumy `P_13_x`/`P_14_x`/`P_15`,
-`Adnotacje` z flagami negatywnymi, `RodzajFaktury=VAT`, trzy pola
-`DodatkowyOpis` z numerem KSeF i znacznikami czasu, pozycje `FaWiersz`,
+`Fa` (`KodWaluty`, `P_1`, `P_2`, sumy `P_13_x`/`P_14_x`/`P_15`, dla waluty
+obcej dodatkowo `P_14_xW` z podatkiem w PLN, `Adnotacje` z flagami
+negatywnymi, `RodzajFaktury=VAT`, trzy pola `DodatkowyOpis` z numerem KSeF
+i znacznikami czasu, pozycje `FaWiersz` — dla waluty obcej z `KursWaluty`,
 `Platnosc` z terminem, przelewem i rachunkiem) — kolejność elementów 1:1
 ze schematem.

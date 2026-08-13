@@ -19,9 +19,16 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
   KSeFReferenceNumber (numer KSeF faktury), InvoicingDate (data
   wystawienia) i KSeFAcquisitionTimeStamp (moment przyjęcia w KSeF),
 - Podmiot3 w wybranej roli (domyślnie 1 = Faktor) z podanym NIP,
+- opcjonalnie plik z NIP-ami sprzedawców: każda faktura dostaje jako
+  sprzedawcę (Podmiot1) kolejny NIP z pliku (round-robin), a numer KSeF
+  faktury zaczyna się od NIP-u jej sprzedawcy (liczniki numerów KSeF
+  rezerwowane osobno dla każdego NIP-u),
 - opcjonalnie plik z NIP-ami dłużników: każda faktura dostaje jako
   nabywcę (Podmiot2) kolejny NIP z pliku (round-robin), dzięki czemu
   system docelowy dopasuje faktury do istniejących w środowisku bytów,
+- faktury w walucie obcej (opcja --waluta): KodWaluty z kodem ISO 4217,
+  KursWaluty na pozycjach oraz kwoty podatku przeliczone na PLN w polach
+  P_14_xW (naliczenie podatku VAT w PLN, art. 106e ust. 11 ustawy),
 - walidacja wygenerowanych plików lokalnym schematem XSD (opcja --waliduj).
 
 Uruchomienie bez argumentów w terminalu włącza tryb interaktywny (kreator).
@@ -258,8 +265,13 @@ class Dluznik:
     nazwa: str
 
 
-def wczytaj_dluznikow(sciezka: Path) -> list[Dluznik]:
-    """Format: jeden wpis na linię: NIP albo NIP;Nazwa. Puste linie i # pomijane."""
+def wczytaj_dluznikow(sciezka: Path, etykieta: str = "dłużników",
+                      nazwa_domyslna: str = "Dłużnik") -> list[Dluznik]:
+    """Format: jeden wpis na linię: NIP albo NIP;Nazwa. Puste linie i # pomijane.
+
+    Ta sama funkcja wczytuje plik sprzedawców (--plik-sprzedawcow) - format
+    jest identyczny, różnią się tylko etykiety w komunikatach.
+    """
     dluznicy: list[Dluznik] = []
     bledne: list[str] = []
     for nr, linia in enumerate(sciezka.read_text(encoding="utf-8-sig").splitlines(), 1):
@@ -268,7 +280,7 @@ def wczytaj_dluznikow(sciezka: Path) -> list[Dluznik]:
             continue
         czesci = [c.strip() for c in linia.split(";", 1)]
         nip = czesci[0].replace("-", "").replace(" ", "")
-        nazwa = czesci[1] if len(czesci) > 1 and czesci[1] else f"Dłużnik NIP {nip}"
+        nazwa = czesci[1] if len(czesci) > 1 and czesci[1] else f"{nazwa_domyslna} NIP {nip}"
         if not nip_format_poprawny(nip):
             bledne.append(f"  linia {nr}: '{czesci[0]}' - niezgodny z wzorcem NIP schematu FA(3)")
             continue
@@ -277,7 +289,7 @@ def wczytaj_dluznikow(sciezka: Path) -> list[Dluznik]:
                   file=sys.stderr)
         dluznicy.append(Dluznik(nip=nip, nazwa=nazwa))
     if bledne:
-        raise SystemExit("Błędne wpisy w pliku dłużników:\n" + "\n".join(bledne))
+        raise SystemExit(f"Błędne wpisy w pliku {etykieta}:\n" + "\n".join(bledne))
     if not dluznicy:
         raise SystemExit(f"Plik {sciezka} nie zawiera żadnego poprawnego NIP.")
     return dluznicy
@@ -295,6 +307,8 @@ class Konfiguracja:
     nip_sprzedawcy: str = "1111111111"
     nazwa_sprzedawcy: str = "Testowy Sprzedawca Sp. z o.o."
     adres_sprzedawcy: str = "ul. Testowa 1, 00-001 Warszawa"
+    plik_sprzedawcow: Path | None = None
+    sprzedawcy: list[Dluznik] = field(default_factory=list)
     nip_nabywcy: str = "2222222222"
     nazwa_nabywcy: str = "Testowy Nabywca S.A."
     adres_nabywcy: str = "ul. Przykładowa 2, 00-002 Kraków"
@@ -311,6 +325,8 @@ class Konfiguracja:
     data_wystawienia: str = ""        # P_1, RRRR-MM-DD; puste -> dziś
     netto: Decimal = Decimal("100.00")
     stawka_vat: str = "23"
+    waluta: str = "PLN"               # KodWaluty, kod ISO 4217
+    kurs_waluty: Decimal | None = None  # kurs do przeliczenia VAT na PLN (P_14_xW); wymagany dla waluty obcej
     rozne_kwoty: bool = False
     linie: int = 1
     termin_platnosci_dni: int = 30
@@ -332,6 +348,21 @@ def sprawdz_konfiguracje(cfg: Konfiguracja) -> None:
         raise SystemExit("Liczba linii faktury musi być w zakresie 1..10000 (limit FaWiersz w FA(3)).")
     if cfg.stawka_vat not in STAWKI_VAT:
         raise SystemExit(f"Obsługiwane stawki VAT: {', '.join(STAWKI_VAT)} (podano: {cfg.stawka_vat}).")
+    if not re.fullmatch(r"[A-Z]{3}", cfg.waluta):
+        raise SystemExit(f"Waluta musi być trzyliterowym kodem ISO 4217 wielkimi literami (podano: '{cfg.waluta}').")
+    if cfg.waluta == "PLN":
+        if cfg.kurs_waluty is not None:
+            raise SystemExit("Kurs waluty ma zastosowanie tylko do faktur w walucie obcej (dla PLN pomiń --kurs-waluty).")
+    else:
+        if cfg.kurs_waluty is None:
+            raise SystemExit(
+                "Dla faktury w walucie obcej podaj kurs do przeliczenia podatku na PLN "
+                "(--kurs-waluty) - jest potrzebny do pól P_14_xW i KursWaluty."
+            )
+        if cfg.kurs_waluty <= 0:
+            raise SystemExit("Kurs waluty musi być dodatni.")
+        if -cfg.kurs_waluty.as_tuple().exponent > 6:
+            raise SystemExit("Kurs waluty może mieć najwyżej 6 miejsc po przecinku (typ TIlosci schematu FA(3)).")
     for etykieta, nip in (("sprzedawcy", cfg.nip_sprzedawcy), ("nabywcy", cfg.nip_nabywcy)):
         if not nip_format_poprawny(nip):
             raise SystemExit(f"NIP {etykieta} '{nip}' jest niezgodny z wzorcem NIP schematu FA(3).")
@@ -418,12 +449,20 @@ def _blok_platnosc(cfg: Konfiguracja) -> str:
 def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]:
     """Zwraca (szablon_faktury, szablon_wiersza).
 
-    Pola zmienne per faktura: %(nip_nabywcy)s, %(nazwa_nabywcy)s, %(p2)s,
-    %(p13)s, %(p14)s, %(p15)s, %(termin)s, %(wiersze)s, %(nr_ksef)s,
+    Pola zmienne per faktura: %(nip_sprzedawcy)s, %(nazwa_sprzedawcy)s,
+    %(nip_nabywcy)s, %(nazwa_nabywcy)s, %(p2)s, %(p13)s, %(p14)s, %(p14w)s
+    (tylko waluta obca), %(p15)s, %(termin)s, %(wiersze)s, %(nr_ksef)s,
     %(opis_data_wystawienia)s, %(opis_czas_przyjecia)s.
     Pola zmienne per wiersz: %(nr)s, %(netto)s.
     """
     p13_el, p14_el = STAWKI_VAT[cfg.stawka_vat]
+
+    # dla waluty obcej: kurs na pozycjach (FaWiersz/KursWaluty) oraz kwota
+    # podatku przeliczona na PLN (Fa/P_14_xW, art. 106e ust. 11 ustawy)
+    waluta_obca = cfg.waluta != "PLN"
+    kurs_wiersz = (f"      <KursWaluty>{format(cfg.kurs_waluty, 'f')}</KursWaluty>\n"
+                   if waluta_obca else "")
+    p14w_blok = f"    <{p14_el}W>%(p14w)s</{p14_el}W>\n" if waluta_obca else ""
 
     szablon_wiersza = f"""\
     <FaWiersz>
@@ -434,7 +473,7 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
       <P_9A>%(netto)s</P_9A>
       <P_11>%(netto)s</P_11>
       <P_12>{cfg.stawka_vat}</P_12>
-    </FaWiersz>
+{kurs_wiersz}    </FaWiersz>
 """
 
     szablon_faktury = f"""\
@@ -448,8 +487,8 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
   </Naglowek>
   <Podmiot1>
     <DaneIdentyfikacyjne>
-      <NIP>{_esc(cfg.nip_sprzedawcy)}</NIP>
-      <Nazwa>{_esc(cfg.nazwa_sprzedawcy)}</Nazwa>
+      <NIP>%(nip_sprzedawcy)s</NIP>
+      <Nazwa>%(nazwa_sprzedawcy)s</Nazwa>
     </DaneIdentyfikacyjne>
     <Adres>
       <KodKraju>PL</KodKraju>
@@ -470,12 +509,12 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
   </Podmiot2>
 {_blok_podmiot3(cfg)}\
   <Fa>
-    <KodWaluty>PLN</KodWaluty>
+    <KodWaluty>{cfg.waluta}</KodWaluty>
     <P_1>%(p1)s</P_1>
     <P_2>%(p2)s</P_2>
     <{p13_el}>%(p13)s</{p13_el}>
     <{p14_el}>%(p14)s</{p14_el}>
-    <P_15>%(p15)s</P_15>
+{p14w_blok}    <P_15>%(p15)s</P_15>
     <Adnotacje>
       <P_16>2</P_16>
       <P_17>2</P_17>
@@ -552,8 +591,24 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     opis_czas_przyjecia = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
 
     plik_stanu = cfg.plik_stanu or PLIK_STANU_DOMYSLNY
-    start_hex = zarezerwuj_zakres_ksef(
-        plik_stanu, cfg.nip_sprzedawcy, data_gen, cfg.ilosc, cfg.start_hex)
+
+    # numer KSeF zaczyna się od NIP-u sprzedawcy, więc przy pliku sprzedawców
+    # każdy NIP ma własną numerację - liczniki rezerwowane osobno per NIP
+    # (powtórzone NIP-y w pliku sumują się w jedną rezerwację)
+    sprzedawcy = cfg.sprzedawcy
+    ilu_sprzedawcow = len(sprzedawcy)
+    if ilu_sprzedawcow:
+        ile_na_nip: dict[str, int] = {}
+        for k, sprzedawca in enumerate(sprzedawcy):
+            ile_na_nip[sprzedawca.nip] = ile_na_nip.get(sprzedawca.nip, 0) + (
+                cfg.ilosc - k + ilu_sprzedawcow - 1) // ilu_sprzedawcow
+        liczniki_ksef = {
+            nip: zarezerwuj_zakres_ksef(plik_stanu, nip, data_gen, ile, cfg.start_hex)
+            for nip, ile in ile_na_nip.items()
+        }
+    else:
+        liczniki_ksef = {cfg.nip_sprzedawcy: zarezerwuj_zakres_ksef(
+            plik_stanu, cfg.nip_sprzedawcy, data_gen, cfg.ilosc, cfg.start_hex)}
 
     szablon, szablon_wiersza = zbuduj_szablony(cfg, data_wytworzenia)
 
@@ -563,15 +618,17 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     dluznicy = cfg.dluznicy
     ilu_dluznikow = len(dluznicy)
 
-    # wartości stałe, gdy brak pliku dłużników
+    # wartości stałe, gdy brak plików sprzedawców/dłużników
+    nip_sprz = escape(cfg.nip_sprzedawcy)
+    nazwa_sprz = escape(cfg.nazwa_sprzedawcy)
     nip_nab = escape(cfg.nip_nabywcy)
     nazwa_nab = escape(cfg.nazwa_nabywcy)
 
     # cache kwot: przy stałych kwotach liczymy raz; przy --rozne-kwoty jest
     # najwyżej 900 wariantów kwoty netto, więc też liczymy każdą raz
-    kwoty_cache: dict[int, tuple[str, str, str, str]] = {}
+    kwoty_cache: dict[int, tuple[str, str, str, str, str]] = {}
 
-    def kwoty(indeks: int) -> tuple[str, str, str, str]:
+    def kwoty(indeks: int) -> tuple[str, str, str, str, str]:
         wariant = (indeks % 900) if cfg.rozne_kwoty else 0
         gotowe = kwoty_cache.get(wariant)
         if gotowe is None:
@@ -579,7 +636,12 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
             suma_netto = netto_linii * cfg.linie
             vat = (suma_netto * stawka).quantize(_GROSZ, rounding=ROUND_HALF_UP)
             brutto = suma_netto + vat
-            gotowe = (f"{netto_linii:.2f}", f"{suma_netto:.2f}", f"{vat:.2f}", f"{brutto:.2f}")
+            # naliczenie podatku VAT w PLN (P_14_xW) - tylko dla waluty obcej
+            vat_pln = ""
+            if cfg.kurs_waluty is not None:
+                vat_pln = f"{(vat * cfg.kurs_waluty).quantize(_GROSZ, rounding=ROUND_HALF_UP):.2f}"
+            gotowe = (f"{netto_linii:.2f}", f"{suma_netto:.2f}", f"{vat:.2f}",
+                      f"{brutto:.2f}", vat_pln)
             kwoty_cache[wariant] = gotowe
         return gotowe
 
@@ -597,9 +659,17 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     katalog = cfg.katalog
 
     for i in range(cfg.ilosc):
-        nr_ksef = numer_ksef(cfg.nip_sprzedawcy, data_gen, start_hex + i)
+        if ilu_sprzedawcow:
+            sprzedawca = sprzedawcy[i % ilu_sprzedawcow]
+            nip_sprzedawcy_biezacy = sprzedawca.nip
+            pola_sprzedawcy = (escape(sprzedawca.nip), escape(sprzedawca.nazwa))
+        else:
+            nip_sprzedawcy_biezacy = cfg.nip_sprzedawcy
+            pola_sprzedawcy = (nip_sprz, nazwa_sprz)
+        nr_ksef = numer_ksef(nip_sprzedawcy_biezacy, data_gen, liczniki_ksef[nip_sprzedawcy_biezacy])
+        liczniki_ksef[nip_sprzedawcy_biezacy] += 1
         nr_faktury = f"{prefiks}{cfg.start_numer + i}"
-        netto_linii, suma_netto, vat, brutto = kwoty(i)
+        netto_linii, suma_netto, vat, brutto, vat_pln = kwoty(i)
 
         if ilu_dluznikow:
             dluznik = dluznicy[i % ilu_dluznikow]
@@ -608,12 +678,15 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
             pola_nabywcy = (nip_nab, nazwa_nab)
 
         xml = szablon % {
+            "nip_sprzedawcy": pola_sprzedawcy[0],
+            "nazwa_sprzedawcy": pola_sprzedawcy[1],
             "nip_nabywcy": pola_nabywcy[0],
             "nazwa_nabywcy": pola_nabywcy[1],
             "p1": p1,
             "p2": escape(nr_faktury),
             "p13": suma_netto,
             "p14": vat,
+            "p14w": vat_pln,
             "p15": brutto,
             "termin": termin,
             "wiersze": wiersze_xml(netto_linii),
@@ -732,8 +805,15 @@ def kreator() -> Konfiguracja:
 
     cfg.ilosc = _pytaj_liczbe("Ile faktur wygenerować", "10")
     cfg.katalog = Path(_pytaj("Katalog wyjściowy", str(cfg.katalog)))
-    cfg.nip_sprzedawcy = _pytaj("NIP sprzedawcy (Podmiot1)", cfg.nip_sprzedawcy)
-    cfg.nazwa_sprzedawcy = _pytaj("Nazwa sprzedawcy", cfg.nazwa_sprzedawcy)
+
+    plik_sprz = _pytaj("Plik z NIP-ami sprzedawców (Enter = bez pliku, stały sprzedawca)")
+    if plik_sprz:
+        cfg.plik_sprzedawcow = Path(plik_sprz)
+        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
+        print(f"  wczytano {len(cfg.sprzedawcy)} sprzedawców - będą przypisywani rotacyjnie jako sprzedawca (Podmiot1)")
+    else:
+        cfg.nip_sprzedawcy = _pytaj("NIP sprzedawcy (Podmiot1)", cfg.nip_sprzedawcy)
+        cfg.nazwa_sprzedawcy = _pytaj("Nazwa sprzedawcy", cfg.nazwa_sprzedawcy)
 
     plik = _pytaj("Plik z NIP-ami dłużników (Enter = bez pliku, stały nabywca)")
     if plik:
@@ -755,6 +835,15 @@ def kreator() -> Konfiguracja:
     else:
         cfg.rola_podmiot3 = None
 
+    cfg.waluta = _pytaj("Waluta faktury (kod ISO 4217)", cfg.waluta).upper()
+    if cfg.waluta != "PLN":
+        while True:
+            try:
+                cfg.kurs_waluty = Decimal(_pytaj("Kurs waluty do przeliczenia podatku VAT na PLN (np. 4.3215)"))
+                break
+            except ArithmeticError:
+                print("  niepoprawna liczba - spróbuj ponownie.")
+
     if _pytaj("Zwalidować wygenerowane pliki schematem XSD? (t/n)", "n").lower().startswith("t"):
         cfg.waliduj = -1
     return cfg
@@ -773,8 +862,12 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ilosc", type=int, default=10, help="liczba faktur do wygenerowania (domyślnie 10)")
     p.add_argument("--katalog", type=Path, default=Path("faktury_wyjsciowe"), help="katalog wyjściowy")
-    p.add_argument("--nip-sprzedawcy", default="1111111111")
+    p.add_argument("--nip-sprzedawcy", default="1111111111", help="stały sprzedawca (gdy brak --plik-sprzedawcow)")
     p.add_argument("--nazwa-sprzedawcy", default="Testowy Sprzedawca Sp. z o.o.")
+    p.add_argument("--plik-sprzedawcow", type=Path, default=None,
+                   help="plik tekstowy: jeden NIP (opcjonalnie ';Nazwa') na linię; "
+                        "faktury dostają te NIP-y rotacyjnie jako sprzedawcę (Podmiot1), "
+                        "a numer KSeF każdej faktury zaczyna się od NIP-u jej sprzedawcy")
     p.add_argument("--nip-nabywcy", default="2222222222", help="stały nabywca (gdy brak --plik-dluznikow)")
     p.add_argument("--nazwa-nabywcy", default="Testowy Nabywca S.A.")
     p.add_argument("--plik-dluznikow", type=Path, default=None,
@@ -797,6 +890,11 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-wystawienia", default="", help="data wystawienia P_1 (RRRR-MM-DD, domyślnie dziś)")
     p.add_argument("--netto", default="100.00", help="kwota netto pojedynczej linii (domyślnie 100.00)")
     p.add_argument("--stawka-vat", default="23", choices=sorted(STAWKI_VAT), help="stawka VAT")
+    p.add_argument("--waluta", default="PLN",
+                   help="kod waluty faktury ISO 4217 (domyślnie PLN); dla waluty obcej wymagany --kurs-waluty")
+    p.add_argument("--kurs-waluty", default=None,
+                   help="kurs do przeliczenia podatku VAT na PLN, np. 4.3215 (wymagany dla waluty obcej, "
+                        "maks. 6 miejsc po przecinku); wypełnia KursWaluty i pola P_14_xW")
     p.add_argument("--rozne-kwoty", action="store_true",
                    help="różnicuj kwoty między fakturami (deterministycznie, 900 wariantów)")
     p.add_argument("--linie", type=int, default=1, help="liczba pozycji (FaWiersz) na fakturze")
@@ -820,6 +918,15 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         raise SystemExit(f"Niepoprawna kwota netto: '{args.netto}'.")
     if netto != netto.quantize(_GROSZ):
         raise SystemExit("Kwota netto może mieć najwyżej 2 miejsca po przecinku.")
+
+    kurs_waluty = None
+    if args.kurs_waluty is not None:
+        try:
+            kurs_waluty = Decimal(args.kurs_waluty)
+        except ArithmeticError:
+            raise SystemExit(f"Niepoprawny kurs waluty: '{args.kurs_waluty}'.") from None
+        if not kurs_waluty.is_finite():
+            raise SystemExit(f"Niepoprawny kurs waluty: '{args.kurs_waluty}'.")
 
     start_hex = None
     if args.start_hex is not None:
@@ -845,6 +952,7 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         katalog=args.katalog,
         nip_sprzedawcy=args.nip_sprzedawcy.strip(),
         nazwa_sprzedawcy=args.nazwa_sprzedawcy,
+        plik_sprzedawcow=args.plik_sprzedawcow,
         nip_nabywcy=args.nip_nabywcy.strip(),
         nazwa_nabywcy=args.nazwa_nabywcy,
         plik_dluznikow=args.plik_dluznikow,
@@ -858,6 +966,8 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         data_wystawienia=args.data_wystawienia,
         netto=netto,
         stawka_vat=args.stawka_vat,
+        waluta=args.waluta.strip().upper(),
+        kurs_waluty=kurs_waluty,
         rozne_kwoty=args.rozne_kwoty,
         linie=args.linie,
         termin_platnosci_dni=args.termin_platnosci_dni,
@@ -866,6 +976,10 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         waliduj=waliduj,
         cicho=args.cicho,
     )
+    if cfg.plik_sprzedawcow is not None:
+        if not cfg.plik_sprzedawcow.exists():
+            raise SystemExit(f"Plik sprzedawców nie istnieje: {cfg.plik_sprzedawcow}")
+        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
     if cfg.plik_dluznikow is not None:
         if not cfg.plik_dluznikow.exists():
             raise SystemExit(f"Plik dłużników nie istnieje: {cfg.plik_dluznikow}")
@@ -892,6 +1006,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  numery faktur:  {wynik.pierwszy_numer_faktury}  ...  {wynik.ostatni_numer_faktury}")
     print(f"  plik stanu numeracji KSeF: {wynik.plik_stanu}")
     print(f"  czas: {wynik.czas_s:.2f} s ({wynik.ilosc / wynik.czas_s:.0f} faktur/s)")
+    if cfg.sprzedawcy:
+        print(f"  sprzedawcy: {len(cfg.sprzedawcy)} NIP-ów przypisywanych rotacyjnie")
     if cfg.dluznicy:
         print(f"  nabywcy (dłużnicy): {len(cfg.dluznicy)} NIP-ów przypisywanych rotacyjnie")
 

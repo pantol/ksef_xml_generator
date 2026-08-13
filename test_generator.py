@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from generator_ksef import (
+    Dluznik,
     Konfiguracja,
     crc8,
     generuj,
@@ -149,6 +150,9 @@ class TestGeneracja(unittest.TestCase):
             {"stawka_vat": "8"},
             {"stawka_vat": "5", "rozne_kwoty": True},
             {"linie": 3},
+            {"waluta": "EUR", "kurs_waluty": Decimal("4.3215")},
+            {"waluta": "USD", "kurs_waluty": Decimal("3.9876"), "linie": 2, "stawka_vat": "8"},
+            {"sprzedawcy": [Dluznik("5265877635", "Alfa"), Dluznik("1111111111", "Beta")]},
             {"nazwa_sprzedawcy": 'Spółka "A&B" <xml> Sp. z o.o.'},  # escaping
         ]
         for zmiany in warianty:
@@ -300,6 +304,132 @@ class TestGeneracja(unittest.TestCase):
             cfg.plik_stanu = Path(tmp) / "stan.json"
             with self.assertRaises(SystemExit):
                 generuj(cfg)
+
+
+class TestWaluta(unittest.TestCase):
+    def test_domyslnie_pln_bez_pol_walutowych(self):
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=1)
+            drzewo = ET.parse(pliki[0])
+            self.assertEqual(drzewo.findtext("fa:Fa/fa:KodWaluty", namespaces=NS), "PLN")
+            self.assertIsNone(drzewo.find("fa:Fa/fa:P_14_1W", namespaces=NS))
+            self.assertIsNone(drzewo.find("fa:Fa/fa:FaWiersz/fa:KursWaluty", namespaces=NS))
+
+    def test_waluta_obca_naliczenie_vat_w_pln(self):
+        """Faktura w EUR: KodWaluty, KursWaluty na pozycji i P_14_1W = VAT x kurs."""
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(
+                tmp, ilosc=1, waluta="EUR", kurs_waluty=Decimal("4.3215"),
+                netto=Decimal("100.00"), stawka_vat="23")
+            drzewo = ET.parse(pliki[0])
+            self.assertEqual(drzewo.findtext("fa:Fa/fa:KodWaluty", namespaces=NS), "EUR")
+            p14 = Decimal(drzewo.findtext("fa:Fa/fa:P_14_1", namespaces=NS))
+            p14w = Decimal(drzewo.findtext("fa:Fa/fa:P_14_1W", namespaces=NS))
+            self.assertEqual(p14, Decimal("23.00"))
+            self.assertEqual(p14w, Decimal("99.39"))  # 23.00 * 4.3215 = 99.3945 -> 99.39
+            self.assertEqual(
+                drzewo.findtext("fa:Fa/fa:FaWiersz/fa:KursWaluty", namespaces=NS), "4.3215")
+            # sumy pozostają w walucie faktury
+            self.assertEqual(drzewo.findtext("fa:Fa/fa:P_15", namespaces=NS), "123.00")
+
+    def test_p14w_dla_kazdej_stawki(self):
+        import xml.etree.ElementTree as ET
+        for stawka, el in (("23", "P_14_1W"), ("8", "P_14_2W"), ("5", "P_14_3W")):
+            with self.subTest(stawka=stawka):
+                with TemporaryDirectory() as tmp:
+                    _, _, pliki = _generuj(
+                        tmp, ilosc=1, waluta="EUR", kurs_waluty=Decimal("4.0"),
+                        stawka_vat=stawka)
+                    drzewo = ET.parse(pliki[0])
+                    self.assertIsNotNone(drzewo.find(f"fa:Fa/fa:{el}", namespaces=NS))
+
+    def test_bledna_konfiguracja_waluty(self):
+        zle = [
+            {"waluta": "eur"},                          # małe litery
+            {"waluta": "EURO"},                         # nie 3 litery
+            {"waluta": "EUR"},                          # brak kursu
+            {"waluta": "EUR", "kurs_waluty": Decimal("0")},      # kurs <= 0
+            {"waluta": "EUR", "kurs_waluty": Decimal("4.1234567")},  # > 6 miejsc
+            {"kurs_waluty": Decimal("4.3215")},         # kurs przy PLN
+        ]
+        for zmiany in zle:
+            with self.subTest(**zmiany):
+                with TemporaryDirectory() as tmp:
+                    with self.assertRaises(SystemExit):
+                        _generuj(tmp, **{"ilosc": 1, **zmiany})
+
+    def test_bledny_kurs_z_cli(self):
+        from generator_ksef import konfiguracja_z_argumentow, zbuduj_parser
+        for kurs in ("abc", "Infinity", "NaN"):
+            with self.subTest(kurs=kurs):
+                args = zbuduj_parser().parse_args([f"--kurs-waluty={kurs}"])
+                with self.assertRaises(SystemExit):
+                    konfiguracja_z_argumentow(args)
+
+
+class TestSprzedawcy(unittest.TestCase):
+    SPRZEDAWCY = [Dluznik("5265877635", "Alfa"), Dluznik("1111111111", "Beta")]
+
+    def test_round_robin_i_numer_ksef_z_nipem_sprzedawcy(self):
+        """Sprzedawca przypisywany rotacyjnie; numer KSeF zaczyna się od jego NIP-u."""
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=5, sprzedawcy=self.SPRZEDAWCY,
+                                   start_hex=0x400, start_numer=1)
+            pary = []
+            for xml_plik in pliki:
+                drzewo = ET.parse(xml_plik)
+                nip = drzewo.findtext("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP", namespaces=NS)
+                nr = drzewo.findtext("fa:Fa/fa:P_2", namespaces=NS)
+                # numer KSeF (nazwa pliku) zaczyna się od NIP-u sprzedawcy tej faktury
+                self.assertTrue(xml_plik.stem.startswith(nip + "-"), xml_plik.name)
+                pary.append((int(nr.rsplit("/", 1)[1]), nip))
+            pary.sort()
+            self.assertEqual([n for _, n in pary],
+                             ["5265877635", "1111111111", "5265877635", "1111111111", "5265877635"])
+
+    def test_bez_pliku_sprzedawcow_staly_sprzedawca(self):
+        import xml.etree.ElementTree as ET
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=3)
+            for xml_plik in pliki:
+                nip = ET.parse(xml_plik).findtext(
+                    "fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP", namespaces=NS)
+                self.assertEqual(nip, "1111111111")
+
+    def test_unikalnosc_numerow_ksef_miedzy_uruchomieniami(self):
+        """Osobne liczniki per NIP sprzedawcy - kolejne uruchomienia się nie pokrywają."""
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            for katalog in ("a", "b"):
+                generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
+                                     ilosc=4, sprzedawcy=self.SPRZEDAWCY, plik_stanu=stan))
+            a = {p.stem for p in (Path(tmp) / "a").glob("*.xml")}
+            b = {p.stem for p in (Path(tmp) / "b").glob("*.xml")}
+            self.assertEqual(len(a), 4)
+            self.assertEqual(len(b), 4)
+            self.assertEqual(a & b, set())
+
+    def test_duplikat_nip_w_pliku_jedna_rezerwacja(self):
+        """Powtórzony NIP sprzedawcy dzieli jedną numerację KSeF."""
+        with TemporaryDirectory() as tmp:
+            sprzedawcy = [Dluznik("5265877635", "Alfa"), Dluznik("5265877635", "Alfa bis")]
+            _, _, pliki = _generuj(tmp, ilosc=4, sprzedawcy=sprzedawcy, start_hex=0x500)
+            liczniki = sorted(int(p.stem[20:32], 16) for p in pliki)
+            self.assertEqual(liczniki, [0x500, 0x501, 0x502, 0x503])
+
+    def test_wczytywanie_pliku_sprzedawcow_z_cli(self):
+        from generator_ksef import konfiguracja_z_argumentow, zbuduj_parser
+        with TemporaryDirectory() as tmp:
+            plik = Path(tmp) / "sprzedawcy.txt"
+            plik.write_text("5265877635;Alfa\n1111111111\n", encoding="utf-8")
+            args = zbuduj_parser().parse_args(["--plik-sprzedawcow", str(plik)])
+            cfg = konfiguracja_z_argumentow(args)
+            self.assertEqual([s.nip for s in cfg.sprzedawcy], ["5265877635", "1111111111"])
+            self.assertEqual(cfg.sprzedawcy[0].nazwa, "Alfa")
+            self.assertEqual(cfg.sprzedawcy[1].nazwa, "Sprzedawca NIP 1111111111")
 
 
 class TestDodatkowyOpis(unittest.TestCase):
