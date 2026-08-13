@@ -15,6 +15,7 @@ from generator_ksef import (
     Konfiguracja,
     crc8,
     generuj,
+    katalog_uruchomienia,
     losowy_poprawny_nip,
     nip_format_poprawny,
     nip_suma_kontrolna_poprawna,
@@ -128,7 +129,7 @@ def _generuj(tmp: str, **zmiany) -> tuple:
     zmiany.setdefault("plik_stanu", Path(tmp) / "stan.json")
     cfg = Konfiguracja(katalog=Path(tmp) / "wyjscie", cicho=True, **zmiany)
     wynik = generuj(cfg)
-    pliki = sorted((Path(tmp) / "wyjscie").glob("*.xml"))
+    pliki = sorted(wynik.katalog.glob("*.xml"))
     return cfg, wynik, pliki
 
 
@@ -181,9 +182,9 @@ class TestGeneracja(unittest.TestCase):
                 dluznicy=wczytaj_dluznikow(plik), start_hex=0x200, start_numer=1,
                 plik_stanu=Path(tmp) / "stan.json",
             )
-            generuj(cfg)
+            wynik = generuj(cfg)
             nipy = []
-            for xml_plik in sorted((Path(tmp) / "wyjscie").glob("*.xml")):
+            for xml_plik in sorted(wynik.katalog.glob("*.xml")):
                 drzewo = ET.parse(xml_plik)
                 nip = drzewo.findtext("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:NIP", namespaces=NS)
                 nr = drzewo.findtext("fa:Fa/fa:P_2", namespaces=NS)
@@ -403,11 +404,13 @@ class TestSprzedawcy(unittest.TestCase):
         """Osobne liczniki per NIP sprzedawcy - kolejne uruchomienia się nie pokrywają."""
         with TemporaryDirectory() as tmp:
             stan = Path(tmp) / "stan.json"
+            katalogi = []
             for katalog in ("a", "b"):
-                generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
-                                     ilosc=4, sprzedawcy=self.SPRZEDAWCY, plik_stanu=stan))
-            a = {p.stem for p in (Path(tmp) / "a").glob("*.xml")}
-            b = {p.stem for p in (Path(tmp) / "b").glob("*.xml")}
+                wynik = generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
+                                             ilosc=4, sprzedawcy=self.SPRZEDAWCY, plik_stanu=stan))
+                katalogi.append(wynik.katalog)
+            a = {p.stem for p in katalogi[0].glob("*.xml")}
+            b = {p.stem for p in katalogi[1].glob("*.xml")}
             self.assertEqual(len(a), 4)
             self.assertEqual(len(b), 4)
             self.assertEqual(a & b, set())
@@ -466,6 +469,51 @@ class TestSprzedawcy(unittest.TestCase):
             self.assertEqual(sorted(liczniki["1111111111"]), [0x700, 0x701, 0x702])
 
 
+class TestPodfoldery(unittest.TestCase):
+    def test_domyslnie_podkatalog_z_data_i_iteracja(self):
+        from datetime import datetime
+        data_gen = datetime.now().strftime("%Y%m%d")
+        with TemporaryDirectory() as tmp:
+            _, wynik, pliki = _generuj(tmp, ilosc=3)
+            self.assertEqual(wynik.katalog.name, f"{data_gen}_001")
+            self.assertEqual(wynik.katalog.parent, Path(tmp) / "wyjscie")
+            self.assertEqual(len(pliki), 3)
+            for plik in pliki:
+                self.assertEqual(plik.parent, wynik.katalog)
+
+    def test_iteracja_rosnie_miedzy_uruchomieniami(self):
+        from datetime import datetime
+        data_gen = datetime.now().strftime("%Y%m%d")
+        with TemporaryDirectory() as tmp:
+            stan = Path(tmp) / "stan.json"
+            _, wynik1, pliki1 = _generuj(tmp, ilosc=2, plik_stanu=stan)
+            _, wynik2, pliki2 = _generuj(tmp, ilosc=2, plik_stanu=stan)
+            self.assertEqual(wynik1.katalog.name, f"{data_gen}_001")
+            self.assertEqual(wynik2.katalog.name, f"{data_gen}_002")
+            # pliki z pierwszego uruchomienia zostają na miejscu
+            self.assertEqual(len(pliki1), 2)
+            self.assertEqual(len(pliki2), 2)
+            self.assertTrue(all(p.exists() for p in pliki1))
+
+    def test_bez_podfolderow_pliki_wprost_w_katalogu(self):
+        with TemporaryDirectory() as tmp:
+            _, wynik, pliki = _generuj(tmp, ilosc=2, podfoldery=False)
+            self.assertEqual(wynik.katalog, Path(tmp) / "wyjscie")
+            self.assertTrue(all(p.parent == wynik.katalog for p in pliki))
+
+    def test_iteracja_ignoruje_obce_wpisy(self):
+        with TemporaryDirectory() as tmp:
+            baza = Path(tmp)
+            (baza / "20260813_003").mkdir()
+            (baza / "20260813_7").mkdir()        # zły format - ignorowany
+            (baza / "notatki").mkdir()           # obcy katalog - ignorowany
+            (baza / "20260813_010.xml").touch()  # plik, nie katalog - ignorowany
+            self.assertEqual(katalog_uruchomienia(baza, "20260813"),
+                             baza / "20260813_004")
+            self.assertEqual(katalog_uruchomienia(baza, "20260814"),
+                             baza / "20260814_001")
+
+
 class TestDodatkowyOpis(unittest.TestCase):
     def test_trzy_pola_w_kazdej_fakturze(self):
         import xml.etree.ElementTree as ET
@@ -500,11 +548,13 @@ class TestUnikalnoscNumerowKsef(unittest.TestCase):
         """Domyślny tryb: kolejne uruchomienia nigdy nie powtarzają numeru KSeF."""
         with TemporaryDirectory() as tmp:
             stan = Path(tmp) / "stan.json"
+            katalogi = []
             for katalog in ("a", "b"):
-                generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
-                                     ilosc=5, plik_stanu=stan))
-            a = {p.stem for p in (Path(tmp) / "a").glob("*.xml")}
-            b = {p.stem for p in (Path(tmp) / "b").glob("*.xml")}
+                wynik = generuj(Konfiguracja(katalog=Path(tmp) / katalog, cicho=True,
+                                             ilosc=5, plik_stanu=stan))
+                katalogi.append(wynik.katalog)
+            a = {p.stem for p in katalogi[0].glob("*.xml")}
+            b = {p.stem for p in katalogi[1].glob("*.xml")}
             self.assertEqual(len(a), 5)
             self.assertEqual(len(b), 5)
             self.assertEqual(a & b, set())

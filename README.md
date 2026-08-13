@@ -18,6 +18,23 @@ Ministerstwa Finansów / CIRF MF:
 > elementem głównym dokumentu jest pojedyncza `<Faktura>`. „Wiele faktur"
 > uzyskuje się liczbą plików (`--ilosc`), nie wieloma fakturami w jednym pliku.
 
+## Katalogi wyjściowe
+
+Każde uruchomienie zapisuje faktury w **osobnym podkatalogu**
+`<katalog>/RRRRMMDD_NNN` — data generacji plus kolejna iteracja tego dnia
+(`001`, `002`, …, wyznaczana na podstawie istniejących podkatalogów), więc
+kolejne partie nie mieszają się ze sobą:
+
+```
+faktury_wyjsciowe/
+├── 20260813_001/   # pierwsze uruchomienie z 13.08.2026
+├── 20260813_002/   # drugie uruchomienie tego dnia
+└── 20260814_001/   # pierwsze uruchomienie następnego dnia
+```
+
+Stare zachowanie (pliki wprost w `--katalog`) przywraca opcja
+`--bez-podfolderow`.
+
 ## Wymagania
 
 - Python 3.9+ — sam generator korzysta **wyłącznie z biblioteki standardowej**,
@@ -179,6 +196,7 @@ Kwoty `P_13_x`, `P_14_x` i `P_15` pozostają w walucie faktury.
 |-------|------------------------|
 | `--ilosc N` | liczba faktur (10) |
 | `--katalog DIR` | katalog wyjściowy (`faktury_wyjsciowe`) |
+| `--bez-podfolderow` | pliki wprost w `--katalog` zamiast podkatalogu `RRRRMMDD_NNN` |
 | `--nip-sprzedawcy` / `--nazwa-sprzedawcy` | Podmiot1 (`1111111111`) |
 | `--plik-sprzedawcow PLIK` | NIP-y sprzedawców przydzielane rotacyjnie jako Podmiot1 (numer KSeF per NIP) |
 | `--nip-nabywcy` / `--nazwa-nabywcy` | Podmiot2, gdy brak pliku dłużników (`2222222222`) |

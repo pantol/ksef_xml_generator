@@ -9,6 +9,9 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
 
 - jeden plik XML = jedna faktura (tak definiuje to schemat FA(3):
   element główny to pojedyncza <Faktura>),
+- każde uruchomienie zapisuje faktury w osobnym podkatalogu
+  <katalog>/RRRRMMDD_NNN (data generacji + kolejna iteracja tego dnia;
+  do wyłączenia opcją --bez-podfolderow),
 - numer KSeF oraz numer faktury inkrementowane o 1 dla każdej kolejnej
   faktury; prefiksem obu jest data generacji (RRRRMMDD),
 - unikalność numerów KSeF między uruchomieniami gwarantuje plik stanu
@@ -214,6 +217,26 @@ def zarezerwuj_zakres_ksef(plik_stanu: Path, nip: str, data_rrrrmmdd: str,
 
 
 # ---------------------------------------------------------------------------
+# Katalog wyjściowy: osobny podkatalog dla każdego uruchomienia
+# ---------------------------------------------------------------------------
+
+
+def katalog_uruchomienia(baza: Path, data_rrrrmmdd: str) -> Path:
+    """Podkatalog bieżącego uruchomienia: <baza>/RRRRMMDD_NNN, gdzie NNN to
+    kolejna iteracja generacji danego dnia (na podstawie istniejących
+    podkatalogów)."""
+    wzorzec = re.compile(rf"{data_rrrrmmdd}_(\d{{3}})\Z")
+    najwyzszy = 0
+    if baza.exists():
+        for wpis in baza.iterdir():
+            if wpis.is_dir():
+                trafienie = wzorzec.fullmatch(wpis.name)
+                if trafienie:
+                    najwyzszy = max(najwyzszy, int(trafienie.group(1)))
+    return baza / f"{data_rrrrmmdd}_{najwyzszy + 1:03d}"
+
+
+# ---------------------------------------------------------------------------
 # NIP
 # ---------------------------------------------------------------------------
 
@@ -306,6 +329,7 @@ def wczytaj_dluznikow(sciezka: Path, etykieta: str = "dłużników",
 class Konfiguracja:
     ilosc: int = 10
     katalog: Path = Path("faktury_wyjsciowe")
+    podfoldery: bool = True       # faktury trafiają do <katalog>/RRRRMMDD_NNN (data + iteracja uruchomienia)
     nip_sprzedawcy: str = "1111111111"
     nazwa_sprzedawcy: str = "Testowy Sprzedawca Sp. z o.o."
     adres_sprzedawcy: str = "ul. Testowa 1, 00-001 Warszawa"
@@ -627,7 +651,9 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     szablon, szablon_wiersza = zbuduj_szablony(cfg, data_wytworzenia)
 
     stawka = Decimal(cfg.stawka_vat) / 100
-    cfg.katalog.mkdir(parents=True, exist_ok=True)
+    katalog_wyj = (katalog_uruchomienia(cfg.katalog, data_gen)
+                   if cfg.podfoldery else cfg.katalog)
+    katalog_wyj.mkdir(parents=True, exist_ok=True)
 
     # wartości stałe, gdy brak plików sprzedawców/dłużników
     nip_sprz = escape(cfg.nip_sprzedawcy)
@@ -667,7 +693,7 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     start = time.perf_counter()
     pierwszy_ksef = ostatni_ksef = ""
     pierwszy_nr = ostatni_nr = ""
-    katalog = cfg.katalog
+    katalog = katalog_wyj
 
     for i in range(cfg.ilosc):
         if ilu_sprzedawcow:
@@ -723,7 +749,7 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
 
     return WynikGeneracji(
         ilosc=cfg.ilosc,
-        katalog=katalog,
+        katalog=katalog_wyj,
         pierwszy_numer_ksef=pierwszy_ksef,
         ostatni_numer_ksef=ostatni_ksef,
         pierwszy_numer_faktury=pierwszy_nr,
@@ -876,6 +902,9 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ilosc", type=int, default=10, help="liczba faktur do wygenerowania (domyślnie 10)")
     p.add_argument("--katalog", type=Path, default=Path("faktury_wyjsciowe"), help="katalog wyjściowy")
+    p.add_argument("--bez-podfolderow", action="store_true",
+                   help="zapisuj faktury wprost w --katalog zamiast w podkatalogu "
+                        "RRRRMMDD_NNN (data + iteracja uruchomienia)")
     p.add_argument("--nip-sprzedawcy", default="1111111111", help="stały sprzedawca (gdy brak --plik-sprzedawcow)")
     p.add_argument("--nazwa-sprzedawcy", default="Testowy Sprzedawca Sp. z o.o.")
     p.add_argument("--plik-sprzedawcow", type=Path, default=None,
@@ -964,6 +993,7 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
     cfg = Konfiguracja(
         ilosc=args.ilosc,
         katalog=args.katalog,
+        podfoldery=not args.bez_podfolderow,
         nip_sprzedawcy=args.nip_sprzedawcy.strip(),
         nazwa_sprzedawcy=args.nazwa_sprzedawcy,
         plik_sprzedawcow=args.plik_sprzedawcow,
@@ -1027,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if cfg.waliduj:
         print("\nWalidacja XSD...")
-        ile, bledy = waliduj_pliki(cfg.katalog, cfg.waliduj, cfg.cicho)
+        ile, bledy = waliduj_pliki(wynik.katalog, cfg.waliduj, cfg.cicho)
         return _raport_walidacji(ile, bledy)
     return 0
 
