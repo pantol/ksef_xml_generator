@@ -34,6 +34,11 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
 - faktury w walucie obcej (opcja --waluta): KodWaluty z kodem ISO 4217,
   KursWaluty na pozycjach oraz kwoty podatku przeliczone na PLN w polach
   P_14_xW (naliczenie podatku VAT w PLN, art. 106e ust. 11 ustawy),
+- faktury korygujące (opcja --korekty KATALOG): RodzajFaktury=KOR, sekcja
+  DaneFaKorygowanej odnosząca się do faktur pierwotnych wczytanych z
+  KATALOGU (wcześniejsze uruchomienia generatora) - każda korekta wskazuje
+  numer faktury korygowanej (P_2), jej datę wystawienia i numer KSeF,
+  przejmując od niej też sprzedawcę i nabywcę; kwoty korekty są ujemne,
 - walidacja wygenerowanych plików lokalnym schematem XSD (opcja --waliduj).
 
 Uruchomienie bez argumentów w terminalu włącza tryb interaktywny (kreator).
@@ -51,6 +56,7 @@ import random
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -85,6 +91,13 @@ STAWKI_VAT = {
     "23": ("P_13_1", "P_14_1"),
     "8": ("P_13_2", "P_14_2"),
     "5": ("P_13_3", "P_14_3"),
+}
+
+# TypKorekty -> opis (tns:TTypKorekty ze schematu FA(3))
+TYPY_KOREKTY = {
+    1: "Korekta skutkująca w dacie ujęcia faktury pierwotnej",
+    2: "Korekta skutkująca w dacie wystawienia faktury korygującej",
+    3: "Korekta skutkująca w dacie innej",
 }
 
 # wzorzec NIP z etd:TNrNIP (ElementarneTypyDanych_v10-0E.xsd)
@@ -321,6 +334,74 @@ def wczytaj_dluznikow(sciezka: Path, etykieta: str = "dłużników",
 
 
 # ---------------------------------------------------------------------------
+# Faktury korygujące: wczytanie faktur pierwotnych z wcześniejszych generacji
+# ---------------------------------------------------------------------------
+
+# uproszczony wzorzec numeru KSeF w nazwie pliku (pełny tns:TNumerKSeF
+# jest sprawdzany w testach)
+_WZORZEC_NAZWY_KSEF = re.compile(r"[0-9A-Z]{10}-\d{8}-[0-9A-F]{12}-[0-9A-F]{2}\Z")
+
+
+@dataclass
+class FakturaPierwotna:
+    """Dane faktury wcześniej wygenerowanej, do której wystawiana jest korekta."""
+    nr_ksef: str
+    nr_faktury: str        # P_2
+    data_wystawienia: str  # P_1
+    nip_sprzedawcy: str
+    nazwa_sprzedawcy: str
+    nip_nabywcy: str
+    nazwa_nabywcy: str
+
+
+def wczytaj_faktury_pierwotne(katalog: Path) -> list[FakturaPierwotna]:
+    """Wczytuje faktury pierwotne z katalogu (rekurencyjnie) - pliki *.xml
+    wygenerowane tym skryptem. Numerem KSeF faktury pierwotnej jest nazwa
+    pliku (tak zapisywane są faktury); gdy nazwa nie pasuje do wzorca numeru
+    KSeF, numer odczytywany jest z pola DodatkowyOpis KSeFReferenceNumber.
+    Pliki bez odczytywalnych danych są pomijane z ostrzeżeniem."""
+    ns = {"fa": NAMESPACE_FA3}
+    faktury: list[FakturaPierwotna] = []
+    for plik in sorted(katalog.rglob("*.xml")):
+        try:
+            korzen = ET.parse(plik).getroot()
+        except ET.ParseError:
+            print(f"UWAGA: pomijam {plik} - nieczytelny XML.", file=sys.stderr)
+            continue
+        if korzen.tag != f"{{{NAMESPACE_FA3}}}Faktura":
+            continue  # obcy XML w katalogu - pomijamy po cichu
+
+        def _tekst(sciezka: str) -> str:
+            return (korzen.findtext(sciezka, "", ns) or "").strip()
+
+        nr_ksef = plik.stem if _WZORZEC_NAZWY_KSEF.match(plik.stem) else ""
+        if not nr_ksef:
+            for opis in korzen.findall("fa:Fa/fa:DodatkowyOpis", ns):
+                if (opis.findtext("fa:Klucz", "", ns) or "") == "KSeFReferenceNumber":
+                    nr_ksef = (opis.findtext("fa:Wartosc", "", ns) or "").strip()
+                    break
+        p1 = _tekst("fa:Fa/fa:P_1")
+        p2 = _tekst("fa:Fa/fa:P_2")
+        nip_sprz = _tekst("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP")
+        nazwa_sprz = _tekst("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:Nazwa")
+        nip_nab = _tekst("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:NIP")
+        nazwa_nab = _tekst("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:Nazwa")
+        braki = [nazwa for nazwa, wartosc in (
+            ("numer KSeF", nr_ksef), ("P_1", p1), ("P_2", p2),
+            ("NIP sprzedawcy", nip_sprz), ("NIP nabywcy", nip_nab),
+        ) if not wartosc]
+        if braki:
+            print(f"UWAGA: pomijam {plik} - brak: {', '.join(braki)}.", file=sys.stderr)
+            continue
+        faktury.append(FakturaPierwotna(
+            nr_ksef=nr_ksef, nr_faktury=p2, data_wystawienia=p1,
+            nip_sprzedawcy=nip_sprz, nazwa_sprzedawcy=nazwa_sprz,
+            nip_nabywcy=nip_nab, nazwa_nabywcy=nazwa_nab,
+        ))
+    return faktury
+
+
+# ---------------------------------------------------------------------------
 # Konfiguracja generacji
 # ---------------------------------------------------------------------------
 
@@ -353,6 +434,9 @@ class Konfiguracja:
     stawka_vat: str = "23"
     waluta: str = "PLN"               # KodWaluty, kod ISO 4217
     kurs_waluty: Decimal | None = None  # kurs do przeliczenia VAT na PLN (P_14_xW); wymagany dla waluty obcej
+    katalog_korygowanych: Path | None = None  # None -> faktury VAT; podany -> faktury korygujące (KOR) do faktur z tego katalogu
+    przyczyna_korekty: str = "Korekta testowa"
+    typ_korekty: int = 2              # 2 = skutkuje w dacie wystawienia faktury korygującej
     rozne_kwoty: bool = False
     linie: int = 1
     termin_platnosci_dni: int = 30
@@ -406,6 +490,11 @@ def sprawdz_konfiguracje(cfg: Konfiguracja) -> None:
             raise SystemExit("Data wystawienia musi mieć format RRRR-MM-DD.") from None
         if not (date(2006, 1, 1) <= p1 <= date(2050, 1, 1)):
             raise SystemExit("Data wystawienia poza zakresem dopuszczanym przez schemat (2006-01-01..2050-01-01).")
+    if cfg.katalog_korygowanych is not None:
+        if cfg.typ_korekty not in TYPY_KOREKTY:
+            raise SystemExit(f"Typ korekty musi być jedną z: {sorted(TYPY_KOREKTY)}.")
+        if not cfg.przyczyna_korekty.strip():
+            raise SystemExit("Przyczyna korekty nie może być pusta.")
     if cfg.ilosc > 1_000_000:
         raise SystemExit("Limit bezpieczeństwa: maksymalnie 1 000 000 faktur na jedno uruchomienie.")
 
@@ -441,7 +530,8 @@ def _blok_podmiot3(cfg: Konfiguracja) -> str:
 
 
 def _blok_platnosc(cfg: Konfiguracja) -> str:
-    if cfg.bez_platnosci:
+    if cfg.bez_platnosci or cfg.katalog_korygowanych is not None:
+        # faktury korygujące generujemy bez sekcji Platnosc
         return ""
     if cfg.rola_podmiot3 == 1:
         # faktura z faktorem: płatność na rachunek faktora
@@ -478,7 +568,9 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
     Pola zmienne per faktura: %(nip_sprzedawcy)s, %(nazwa_sprzedawcy)s,
     %(nip_nabywcy)s, %(nazwa_nabywcy)s, %(p2)s, %(p13)s, %(p14)s, %(p14w)s
     (tylko waluta obca), %(p15)s, %(termin)s, %(wiersze)s, %(nr_ksef)s,
-    %(opis_data_wystawienia)s, %(opis_czas_przyjecia)s.
+    %(opis_data_wystawienia)s, %(opis_czas_przyjecia)s oraz dla faktur
+    korygujących %(data_korygowanej)s, %(nr_fa_korygowanej)s,
+    %(nr_ksef_korygowanej)s.
     Pola zmienne per wiersz: %(nr)s, %(netto)s.
     """
     p13_el, p14_el = STAWKI_VAT[cfg.stawka_vat]
@@ -489,6 +581,23 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
     kurs_wiersz = (f"      <KursWaluty>{format(cfg.kurs_waluty, 'f')}</KursWaluty>\n"
                    if waluta_obca else "")
     p14w_blok = f"    <{p14_el}W>%(p14w)s</{p14_el}W>\n" if waluta_obca else ""
+
+    # dla faktur korygujących: RodzajFaktury=KOR plus sekcja z danymi faktury
+    # korygowanej (kolejność elementów 1:1 ze schematem FA(3))
+    if cfg.katalog_korygowanych is not None:
+        blok_rodzaju = f"""\
+    <RodzajFaktury>KOR</RodzajFaktury>
+    <PrzyczynaKorekty>{_esc(cfg.przyczyna_korekty)}</PrzyczynaKorekty>
+    <TypKorekty>{cfg.typ_korekty}</TypKorekty>
+    <DaneFaKorygowanej>
+      <DataWystFaKorygowanej>%(data_korygowanej)s</DataWystFaKorygowanej>
+      <NrFaKorygowanej>%(nr_fa_korygowanej)s</NrFaKorygowanej>
+      <NrKSeF>1</NrKSeF>
+      <NrKSeFFaKorygowanej>%(nr_ksef_korygowanej)s</NrKSeFFaKorygowanej>
+    </DaneFaKorygowanej>
+"""
+    else:
+        blok_rodzaju = "    <RodzajFaktury>VAT</RodzajFaktury>\n"
 
     szablon_wiersza = f"""\
     <FaWiersz>
@@ -557,7 +666,7 @@ def zbuduj_szablony(cfg: Konfiguracja, data_wytworzenia: str) -> tuple[str, str]
         <P_PMarzyN>1</P_PMarzyN>
       </PMarzy>
     </Adnotacje>
-    <RodzajFaktury>VAT</RodzajFaktury>
+{blok_rodzaju}\
     <DodatkowyOpis>
       <Klucz>KSeFReferenceNumber</Klucz>
       <Wartosc>%(nr_ksef)s</Wartosc>
@@ -612,11 +721,22 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
             "liczbę dni terminu albo użyj --bez-platnosci."
         )
     termin = data_terminu.isoformat()
-    prefiks = cfg.prefiks_numeru or f"FV/{data_gen}/"
+    prefiks = cfg.prefiks_numeru or (
+        f"FVK/{data_gen}/" if cfg.katalog_korygowanych is not None else f"FV/{data_gen}/")
     opis_data_wystawienia = date.fromisoformat(p1).strftime("%d.%m.%Y") + " 00:00:00"
     opis_czas_przyjecia = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
 
     plik_stanu = cfg.plik_stanu or PLIK_STANU_DOMYSLNY
+
+    # faktury korygujące odnoszą się do wcześniej wygenerowanych faktur
+    korygowane: list[FakturaPierwotna] | None = None
+    if cfg.katalog_korygowanych is not None:
+        if not cfg.katalog_korygowanych.is_dir():
+            raise SystemExit(f"Katalog faktur korygowanych nie istnieje: {cfg.katalog_korygowanych}")
+        korygowane = wczytaj_faktury_pierwotne(cfg.katalog_korygowanych)
+        if not korygowane:
+            raise SystemExit(f"Katalog {cfg.katalog_korygowanych} nie zawiera żadnej faktury "
+                             "pierwotnej (plików *.xml wygenerowanych tym skryptem).")
 
     # numer KSeF zaczyna się od NIP-u sprzedawcy, więc przy pliku sprzedawców
     # każdy NIP ma własną numerację - liczniki rezerwowane osobno per NIP
@@ -629,7 +749,18 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     # kartezjański: nabywca = dluznicy[i % D], sprzedawca = sprzedawcy[(i // D) % S],
     # więc każda kombinacja występuje równo często
     wszystkie_kombinacje = bool(ilu_sprzedawcow and ilu_dluznikow)
-    if ilu_sprzedawcow:
+    if korygowane is not None:
+        # korekta nosi numer KSeF z NIP-em sprzedawcy faktury pierwotnej,
+        # więc liczniki rezerwowane są per NIP sprzedawcy faktur korygowanych
+        ile_na_nip = {}
+        for i in range(cfg.ilosc):
+            nip = korygowane[i % len(korygowane)].nip_sprzedawcy
+            ile_na_nip[nip] = ile_na_nip.get(nip, 0) + 1
+        liczniki_ksef = {
+            nip: zarezerwuj_zakres_ksef(plik_stanu, nip, data_gen, ile, cfg.start_hex)
+            for nip, ile in ile_na_nip.items()
+        }
+    elif ilu_sprzedawcow:
         if wszystkie_kombinacje:
             pelne, reszta = divmod(cfg.ilosc, ilu_sprzedawcow * ilu_dluznikow)
             liczby = [pelne * ilu_dluznikow + min(max(reszta - k * ilu_dluznikow, 0), ilu_dluznikow)
@@ -664,12 +795,14 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     # cache kwot: przy stałych kwotach liczymy raz; przy --rozne-kwoty jest
     # najwyżej 900 wariantów kwoty netto, więc też liczymy każdą raz
     kwoty_cache: dict[int, tuple[str, str, str, str, str]] = {}
+    # faktury korygujące wystawiamy z kwotami ujemnymi (korekta in minus)
+    znak = Decimal(-1) if korygowane is not None else Decimal(1)
 
     def kwoty(indeks: int) -> tuple[str, str, str, str, str]:
         wariant = (indeks % 900) if cfg.rozne_kwoty else 0
         gotowe = kwoty_cache.get(wariant)
         if gotowe is None:
-            netto_linii = cfg.netto + wariant
+            netto_linii = znak * (cfg.netto + wariant)
             suma_netto = netto_linii * cfg.linie
             vat = (suma_netto * stawka).quantize(_GROSZ, rounding=ROUND_HALF_UP)
             brutto = suma_netto + vat
@@ -696,26 +829,33 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
     katalog = katalog_wyj
 
     for i in range(cfg.ilosc):
-        if ilu_sprzedawcow:
-            if wszystkie_kombinacje:
-                sprzedawca = sprzedawcy[(i // ilu_dluznikow) % ilu_sprzedawcow]
-            else:
-                sprzedawca = sprzedawcy[i % ilu_sprzedawcow]
-            nip_sprzedawcy_biezacy = sprzedawca.nip
-            pola_sprzedawcy = (escape(sprzedawca.nip), escape(sprzedawca.nazwa))
+        # korekta odnosi się do kolejnej faktury pierwotnej (round-robin) i
+        # przejmuje od niej sprzedawcę oraz nabywcę
+        korygowana = korygowane[i % len(korygowane)] if korygowane is not None else None
+        if korygowana is not None:
+            nip_sprzedawcy_biezacy = korygowana.nip_sprzedawcy
+            pola_sprzedawcy = (escape(korygowana.nip_sprzedawcy), escape(korygowana.nazwa_sprzedawcy))
+            pola_nabywcy = (escape(korygowana.nip_nabywcy), escape(korygowana.nazwa_nabywcy))
         else:
-            nip_sprzedawcy_biezacy = cfg.nip_sprzedawcy
-            pola_sprzedawcy = (nip_sprz, nazwa_sprz)
+            if ilu_sprzedawcow:
+                if wszystkie_kombinacje:
+                    sprzedawca = sprzedawcy[(i // ilu_dluznikow) % ilu_sprzedawcow]
+                else:
+                    sprzedawca = sprzedawcy[i % ilu_sprzedawcow]
+                nip_sprzedawcy_biezacy = sprzedawca.nip
+                pola_sprzedawcy = (escape(sprzedawca.nip), escape(sprzedawca.nazwa))
+            else:
+                nip_sprzedawcy_biezacy = cfg.nip_sprzedawcy
+                pola_sprzedawcy = (nip_sprz, nazwa_sprz)
+            if ilu_dluznikow:
+                dluznik = dluznicy[i % ilu_dluznikow]
+                pola_nabywcy = (escape(dluznik.nip), escape(dluznik.nazwa))
+            else:
+                pola_nabywcy = (nip_nab, nazwa_nab)
         nr_ksef = numer_ksef(nip_sprzedawcy_biezacy, data_gen, liczniki_ksef[nip_sprzedawcy_biezacy])
         liczniki_ksef[nip_sprzedawcy_biezacy] += 1
         nr_faktury = f"{prefiks}{cfg.start_numer + i}"
         netto_linii, suma_netto, vat, brutto, vat_pln = kwoty(i)
-
-        if ilu_dluznikow:
-            dluznik = dluznicy[i % ilu_dluznikow]
-            pola_nabywcy = (escape(dluznik.nip), escape(dluznik.nazwa))
-        else:
-            pola_nabywcy = (nip_nab, nazwa_nab)
 
         xml = szablon % {
             "nip_sprzedawcy": pola_sprzedawcy[0],
@@ -733,6 +873,9 @@ def generuj(cfg: Konfiguracja) -> WynikGeneracji:
             "nr_ksef": nr_ksef,
             "opis_data_wystawienia": opis_data_wystawienia,
             "opis_czas_przyjecia": opis_czas_przyjecia,
+            "data_korygowanej": korygowana.data_wystawienia if korygowana else "",
+            "nr_fa_korygowanej": escape(korygowana.nr_faktury) if korygowana else "",
+            "nr_ksef_korygowanej": korygowana.nr_ksef if korygowana else "",
         }
 
         with open(katalog / f"{nr_ksef}.xml", "w", encoding="utf-8", newline="\n") as plik:
@@ -846,21 +989,35 @@ def kreator() -> Konfiguracja:
     cfg.ilosc = _pytaj_liczbe("Ile faktur wygenerować", "10")
     cfg.katalog = Path(_pytaj("Katalog wyjściowy", str(cfg.katalog)))
 
-    plik_sprz = _pytaj("Plik z NIP-ami sprzedawców (Enter = bez pliku, stały sprzedawca)")
+    korekty = _pytaj("Generować faktury korygujące do wcześniej wygenerowanych faktur? (t/n)", "n").lower().startswith("t")
+    if korekty:
+        cfg.katalog_korygowanych = Path(_pytaj("Katalog z fakturami pierwotnymi (z wcześniejszych uruchomień)"))
+        cfg.przyczyna_korekty = _pytaj("Przyczyna korekty", cfg.przyczyna_korekty)
+        print("Typy korekty:")
+        for nr_typu, opis in TYPY_KOREKTY.items():
+            print(f"  {nr_typu} - {opis}")
+        cfg.typ_korekty = _pytaj_liczbe("Typ korekty", "2", set(TYPY_KOREKTY))
+        print("  dane sprzedawcy i nabywcy korekty przejmą z faktur pierwotnych")
+
+    plik_sprz = ""
+    if not korekty:
+        plik_sprz = _pytaj("Plik z NIP-ami sprzedawców (Enter = bez pliku, stały sprzedawca)")
     if plik_sprz:
         cfg.plik_sprzedawcow = Path(plik_sprz)
         cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
         print(f"  wczytano {len(cfg.sprzedawcy)} sprzedawców - będą przypisywani rotacyjnie jako sprzedawca (Podmiot1)")
-    else:
+    elif not korekty:
         cfg.nip_sprzedawcy = _pytaj("NIP sprzedawcy (Podmiot1)", cfg.nip_sprzedawcy)
         cfg.nazwa_sprzedawcy = _pytaj("Nazwa sprzedawcy", cfg.nazwa_sprzedawcy)
 
-    plik = _pytaj("Plik z NIP-ami dłużników (Enter = bez pliku, stały nabywca)")
+    plik = ""
+    if not korekty:
+        plik = _pytaj("Plik z NIP-ami dłużników (Enter = bez pliku, stały nabywca)")
     if plik:
         cfg.plik_dluznikow = Path(plik)
         cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow)
         print(f"  wczytano {len(cfg.dluznicy)} dłużników - będą przypisywani rotacyjnie jako nabywca (Podmiot2)")
-    else:
+    elif not korekty:
         cfg.nip_nabywcy = _pytaj("NIP nabywcy (Podmiot2)", cfg.nip_nabywcy)
         cfg.nazwa_nabywcy = _pytaj("Nazwa nabywcy", cfg.nazwa_nabywcy)
 
@@ -938,6 +1095,17 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     p.add_argument("--kurs-waluty", default=None,
                    help="kurs do przeliczenia podatku VAT na PLN, np. 4.3215 (wymagany dla waluty obcej, "
                         "maks. 6 miejsc po przecinku); wypełnia KursWaluty i pola P_14_xW")
+    p.add_argument("--korekty", type=Path, default=None, metavar="KATALOG",
+                   help="generuj faktury korygujące (RodzajFaktury=KOR) do faktur pierwotnych "
+                        "z KATALOGU (wcześniejsze uruchomienia generatora, przeszukiwany "
+                        "rekurencyjnie); każda korekta odnosi się do kolejnej faktury "
+                        "pierwotnej (round-robin), przejmując jej sprzedawcę, nabywcę, numer, "
+                        "datę wystawienia i numer KSeF; kwoty korekty są ujemne")
+    p.add_argument("--przyczyna-korekty", default="Korekta testowa",
+                   help="treść pola PrzyczynaKorekty (tryb --korekty)")
+    p.add_argument("--typ-korekty", type=int, default=2, choices=sorted(TYPY_KOREKTY),
+                   help="typ skutku korekty: 1 = w dacie ujęcia faktury pierwotnej, "
+                        "2 = w dacie wystawienia korekty (domyślnie), 3 = w dacie innej")
     p.add_argument("--rozne-kwoty", action="store_true",
                    help="różnicuj kwoty między fakturami (deterministycznie, 900 wariantów)")
     p.add_argument("--linie", type=int, default=1, help="liczba pozycji (FaWiersz) na fakturze")
@@ -1012,6 +1180,9 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         stawka_vat=args.stawka_vat,
         waluta=args.waluta.strip().upper(),
         kurs_waluty=kurs_waluty,
+        katalog_korygowanych=args.korekty,
+        przyczyna_korekty=args.przyczyna_korekty,
+        typ_korekty=args.typ_korekty,
         rozne_kwoty=args.rozne_kwoty,
         linie=args.linie,
         termin_platnosci_dni=args.termin_platnosci_dni,
@@ -1021,10 +1192,16 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         cicho=args.cicho,
     )
     if cfg.plik_sprzedawcow is not None:
+        if cfg.katalog_korygowanych is not None:
+            raise SystemExit("Opcji --korekty nie łączy się z --plik-sprzedawcow - "
+                             "dane sprzedawcy korekta przejmuje z faktury pierwotnej.")
         if not cfg.plik_sprzedawcow.exists():
             raise SystemExit(f"Plik sprzedawców nie istnieje: {cfg.plik_sprzedawcow}")
         cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
     if cfg.plik_dluznikow is not None:
+        if cfg.katalog_korygowanych is not None:
+            raise SystemExit("Opcji --korekty nie łączy się z --plik-dluznikow - "
+                             "dane nabywcy korekta przejmuje z faktury pierwotnej.")
         if not cfg.plik_dluznikow.exists():
             raise SystemExit(f"Plik dłużników nie istnieje: {cfg.plik_dluznikow}")
         cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow)
@@ -1054,6 +1231,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  sprzedawcy: {len(cfg.sprzedawcy)} NIP-ów przypisywanych rotacyjnie")
     if cfg.dluznicy:
         print(f"  nabywcy (dłużnicy): {len(cfg.dluznicy)} NIP-ów przypisywanych rotacyjnie")
+    if cfg.katalog_korygowanych is not None:
+        print(f"  faktury korygujące (KOR) do faktur pierwotnych z: {cfg.katalog_korygowanych}")
 
     if cfg.waliduj:
         print("\nWalidacja XSD...")
