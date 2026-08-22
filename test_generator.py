@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import unittest
+import xml.etree.ElementTree as ET
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +24,7 @@ from generator_ksef import (
     numer_ksef,
     waliduj_pliki,
     wczytaj_dluznikow,
+    wczytaj_faktury_pierwotne,
     zarezerwuj_zakres_ksef,
 )
 
@@ -602,6 +604,173 @@ class TestUnikalnoscNumerowKsef(unittest.TestCase):
             stan = Path(tmp) / "stan.json"
             with self.assertRaises(SystemExit):
                 zarezerwuj_zakres_ksef(stan, "1111111111", "20260806", 2, 0xFFFFFFFFFFFF)
+
+
+def _generuj_pierwotne(tmp: str, ilosc: int = 3, **zmiany) -> Path:
+    """Generuje faktury pierwotne i zwraca katalog z plikami XML."""
+    cfg = Konfiguracja(katalog=Path(tmp) / "pierwotne", cicho=True,
+                       plik_stanu=Path(tmp) / "stan.json", ilosc=ilosc, **zmiany)
+    wynik = generuj(cfg)
+    return wynik.katalog
+
+
+def _generuj_korekty(tmp: str, katalog_pierwotnych: Path, ilosc: int = 3, **zmiany) -> tuple:
+    zmiany.setdefault("plik_stanu", Path(tmp) / "stan.json")
+    cfg = Konfiguracja(katalog=Path(tmp) / "korekty", cicho=True,
+                       katalog_korygowanych=katalog_pierwotnych, ilosc=ilosc, **zmiany)
+    wynik = generuj(cfg)
+    pliki = sorted(wynik.katalog.glob("*.xml"))
+    return cfg, wynik, pliki
+
+
+def _pola_korekty(plik: Path) -> dict:
+    """Wybrane pola faktury korygującej sparsowane z XML."""
+    korzen = ET.parse(plik).getroot()
+    dane = korzen.find("fa:Fa/fa:DaneFaKorygowanej", NS)
+
+    def _tekst(sciezka: str, wezel=korzen) -> str:
+        return (wezel.findtext(sciezka, "", NS) or "").strip()
+
+    return {
+        "rodzaj": _tekst("fa:Fa/fa:RodzajFaktury"),
+        "przyczyna": _tekst("fa:Fa/fa:PrzyczynaKorekty"),
+        "typ": _tekst("fa:Fa/fa:TypKorekty"),
+        "p2": _tekst("fa:Fa/fa:P_2"),
+        "p13_1": _tekst("fa:Fa/fa:P_13_1"),
+        "p14_1": _tekst("fa:Fa/fa:P_14_1"),
+        "p15": _tekst("fa:Fa/fa:P_15"),
+        "wiersz_netto": _tekst("fa:Fa/fa:FaWiersz/fa:P_11"),
+        "nip_sprzedawcy": _tekst("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP"),
+        "nip_nabywcy": _tekst("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:NIP"),
+        "data_korygowanej": _tekst("fa:DataWystFaKorygowanej", dane),
+        "nr_fa_korygowanej": _tekst("fa:NrFaKorygowanej", dane),
+        "znacznik_ksef": _tekst("fa:NrKSeF", dane),
+        "nr_ksef_korygowanej": _tekst("fa:NrKSeFFaKorygowanej", dane),
+    }
+
+
+class TestKorekty(unittest.TestCase):
+    def test_struktura_korekty_zgodna_ze_schematem(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 3)
+            _, _, pliki = _generuj_korekty(tmp, pierwotne, 3)
+            self.assertEqual(len(pliki), 3)
+            for plik in pliki:
+                pola = _pola_korekty(plik)
+                self.assertEqual(pola["rodzaj"], "KOR")
+                self.assertEqual(pola["przyczyna"], "Korekta testowa")
+                self.assertEqual(pola["typ"], "2")
+                self.assertEqual(pola["znacznik_ksef"], "1")
+                self.assertIsNotNone(WZORZEC_NUMERU_KSEF.match(pola["nr_ksef_korygowanej"]))
+            ile, bledy = waliduj_pliki(pliki[0].parent)
+            self.assertEqual(ile, 3)
+            self.assertEqual(bledy, [])
+
+    def test_korekta_odnosi_sie_do_faktury_pierwotnej(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 3, data_wystawienia="2026-07-15")
+            _, _, pliki = _generuj_korekty(tmp, pierwotne, 3)
+            # faktury pierwotne w kolejności sortowania nazw plików = kolejność
+            # generacji, więc korekta i odnosi się do pierwotnej i (round-robin)
+            pierwotne_pliki = sorted(pierwotne.glob("*.xml"))
+            for i, plik in enumerate(pliki):
+                pola = _pola_korekty(plik)
+                pierwotna = pierwotne_pliki[i % len(pierwotne_pliki)]
+                korzen_p = ET.parse(pierwotna).getroot()
+                self.assertEqual(pola["nr_fa_korygowanej"],
+                                 korzen_p.findtext("fa:Fa/fa:P_2", "", NS))
+                self.assertEqual(pola["data_korygowanej"], "2026-07-15")
+                # numer KSeF faktury korygowanej = nazwa pliku faktury pierwotnej
+                self.assertEqual(pola["nr_ksef_korygowanej"], pierwotna.stem)
+                # sprzedawca i nabywca korekty = sprzedawca i nabywca pierwotnej
+                self.assertEqual(pola["nip_sprzedawcy"],
+                                 korzen_p.findtext("fa:Podmiot1/fa:DaneIdentyfikacyjne/fa:NIP", "", NS))
+                self.assertEqual(pola["nip_nabywcy"],
+                                 korzen_p.findtext("fa:Podmiot2/fa:DaneIdentyfikacyjne/fa:NIP", "", NS))
+
+    def test_kwoty_korekty_ujemne(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 1)
+            _, _, pliki = _generuj_korekty(tmp, pierwotne, 1, netto=Decimal("200.00"))
+            pola = _pola_korekty(pliki[0])
+            self.assertEqual(pola["wiersz_netto"], "-200.00")
+            self.assertEqual(pola["p13_1"], "-200.00")
+            self.assertEqual(pola["p14_1"], "-46.00")
+            self.assertEqual(pola["p15"], "-246.00")
+
+    def test_domyslny_prefiks_numeru_korekty(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 2)
+            _, wynik, _ = _generuj_korekty(tmp, pierwotne, 2)
+            self.assertTrue(wynik.pierwszy_numer_faktury.startswith("FVK/"))
+
+    def test_numer_ksef_korekty_z_nipem_sprzedawcy_pierwotnej(self):
+        with TemporaryDirectory() as tmp:
+            plik_sprzedawcow = Path(tmp) / "sprzedawcy.txt"
+            plik_sprzedawcow.write_text("5265877635;Alfa\n8674483255;Beta\n", encoding="utf-8")
+            pierwotne = _generuj_pierwotne(tmp, 4, plik_sprzedawcow=plik_sprzedawcow,
+                                           sprzedawcy=[Dluznik("5265877635", "Alfa"),
+                                                       Dluznik("8674483255", "Beta")])
+            _, _, pliki = _generuj_korekty(tmp, pierwotne, 4)
+            for plik in pliki:
+                pola = _pola_korekty(plik)
+                # numer KSeF korekty zaczyna się od NIP-u sprzedawcy pierwotnej
+                self.assertTrue(plik.stem.startswith(pola["nip_sprzedawcy"]))
+                # numer KSeF pierwotnej też zaczyna się od jej NIP-u sprzedawcy
+                self.assertTrue(pola["nr_ksef_korygowanej"].startswith(pola["nip_sprzedawcy"]))
+
+    def test_korekty_unikalne_numery_ksef(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 3)
+            _, _, pliki = _generuj_korekty(tmp, pierwotne, 10)
+            numery = [p.stem for p in pliki]
+            self.assertEqual(len(numery), len(set(numery)))
+            # numery korekt nie kolidują z numerami faktur pierwotnych
+            pierwotne_numery = {p.stem for p in pierwotne.glob("*.xml")}
+            self.assertTrue(pierwotne_numery.isdisjoint(numery))
+
+    def test_wczytywanie_pierwotnych_pomija_obce_pliki(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 2)
+            (pierwotne / "smieci.xml").write_text("<inny>Dokument</inny>", encoding="utf-8")
+            (pierwotne / "zepsuty.xml").write_text("to nie jest xml", encoding="utf-8")
+            faktury = wczytaj_faktury_pierwotne(pierwotne)
+            self.assertEqual(len(faktury), 2)
+
+    def test_numer_ksef_z_opisu_gdy_nazwa_pliku_inna(self):
+        with TemporaryDirectory() as tmp:
+            pierwotne = _generuj_pierwotne(tmp, 1)
+            zrodlo = next(pierwotne.glob("*.xml"))
+            nr_ksef = zrodlo.stem
+            zrodlo.rename(pierwotne / "faktura_pierwotna.xml")
+            faktury = wczytaj_faktury_pierwotne(pierwotne)
+            self.assertEqual(len(faktury), 1)
+            self.assertEqual(faktury[0].nr_ksef, nr_ksef)
+
+    def test_blad_gdy_brak_faktur_pierwotnych(self):
+        with TemporaryDirectory() as tmp:
+            pusty = Path(tmp) / "pusty"
+            pusty.mkdir()
+            with self.assertRaises(SystemExit):
+                _generuj_korekty(tmp, pusty, 1)
+            with self.assertRaises(SystemExit):
+                _generuj_korekty(tmp, Path(tmp) / "nieistniejacy", 1)
+
+    def test_konflikt_z_plikami_nip_z_cli(self):
+        from generator_ksef import konfiguracja_z_argumentow, zbuduj_parser
+        for dodatkowa in (["--plik-sprzedawcow", "x.txt"], ["--plik-dluznikow", "x.txt"]):
+            args = zbuduj_parser().parse_args(["--korekty", "katalog", *dodatkowa])
+            with self.assertRaises(SystemExit):
+                konfiguracja_z_argumentow(args)
+
+    def test_faktura_vat_bez_pol_korekty(self):
+        with TemporaryDirectory() as tmp:
+            _, _, pliki = _generuj(tmp, ilosc=1)
+            korzen = ET.parse(pliki[0]).getroot()
+            fa = korzen.find("fa:Fa", NS)
+            self.assertEqual(fa.findtext("fa:RodzajFaktury", "", NS), "VAT")
+            self.assertIsNone(fa.find("fa:DaneFaKorygowanej", NS))
+            self.assertIsNone(fa.find("fa:PrzyczynaKorekty", NS))
 
 
 if __name__ == "__main__":

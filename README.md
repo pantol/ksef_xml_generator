@@ -190,6 +190,44 @@ Zgodnie ze schematem FA(3) faktura walutowa zawiera wtedy dodatkowo:
 
 Kwoty `P_13_x`, `P_14_x` i `P_15` pozostają w walucie faktury.
 
+## Faktury korygujące
+
+Opcja `--korekty KATALOG` generuje **faktury korygujące** (`RodzajFaktury=KOR`)
+do faktur pierwotnych wczytanych z `KATALOGU` — czyli z wcześniejszych
+uruchomień tego generatora (katalog przeszukiwany jest rekurencyjnie, więc
+można wskazać zarówno katalog zbiorczy `faktury_wyjsciowe`, jak i pojedynczy
+podkatalog `RRRRMMDD_NNN`):
+
+```bash
+# 1. generujemy faktury pierwotne
+python3 generator_ksef.py --ilosc 100 --katalog faktury_wyjsciowe
+
+# 2. generujemy korekty odnoszące się do nich
+python3 generator_ksef.py --ilosc 20 --korekty faktury_wyjsciowe --waliduj
+```
+
+Każda korekta odnosi się do kolejnej faktury pierwotnej (round-robin) i:
+
+- wypełnia `DaneFaKorygowanej`: `DataWystFaKorygowanej` (P_1 pierwotnej),
+  `NrFaKorygowanej` (P_2 pierwotnej) oraz `NrKSeF=1` z
+  `NrKSeFFaKorygowanej` — numerem KSeF faktury pierwotnej (nazwa jej pliku),
+- **przejmuje sprzedawcę i nabywcę z faktury pierwotnej** (Podmiot1/Podmiot2),
+  dzięki czemu numer KSeF korekty zaczyna się od NIP-u sprzedawcy faktury
+  korygowanej (liczniki rezerwowane per NIP, jak przy `--plik-sprzedawcow`),
+- ma **ujemne kwoty** (korekta in minus): `P_13_x`, `P_14_x`, `P_15` i pozycje,
+- nie zawiera sekcji `Platnosc`,
+- numerowana jest domyślnie prefiksem `FVK/RRRRMMDD/n` (do zmiany opcją
+  `--prefiks-numeru`), a własne numery KSeF korekt rezerwowane są w pliku
+  stanu jak zwykle — nie kolidują z numerami faktur pierwotnych ani
+  późniejszych partii.
+
+Opcje dodatkowe: `--przyczyna-korekty` (domyślnie „Korekta testowa") oraz
+`--typ-korekty {1,2,3}` (skutek korekty: 1 = w dacie ujęcia faktury
+pierwotnej, 2 = w dacie wystawienia korekty — domyślnie, 3 = w dacie innej).
+Trybu `--korekty` nie łączy się z `--plik-sprzedawcow`/`--plik-dluznikow` —
+dane podmiotów pochodzą z faktur pierwotnych. Pliki z katalogu, które nie są
+czytelnymi fakturami FA(3) z kompletem danych, są pomijane z ostrzeżeniem.
+
 ## Najważniejsze opcje
 
 | Opcja | Znaczenie (domyślnie) |
@@ -208,6 +246,8 @@ Kwoty `P_13_x`, `P_14_x` i `P_15` pozostają w walucie faktury.
 | `--data-wystawienia RRRR-MM-DD` | pole P_1 (dziś) |
 | `--netto KWOTA` / `--stawka-vat {5,8,23}` / `--linie N` | kwoty i pozycje (100.00 / 23 / 1) |
 | `--waluta ISO` / `--kurs-waluty KURS` | faktura w walucie obcej (PLN / wymagany dla waluty obcej) |
+| `--korekty KATALOG` | faktury korygujące (KOR) do faktur pierwotnych z KATALOGU |
+| `--przyczyna-korekty` / `--typ-korekty {1,2,3}` | pola korekty („Korekta testowa" / 2) |
 | `--rozne-kwoty` | deterministycznie różnicuje kwoty między fakturami |
 | `--termin-platnosci-dni N` / `--bez-platnosci` | sekcja Platnosc (30 dni) |
 | `--waliduj [N]` | po generacji walidacja XSD wszystkich plików albo próbki N |
@@ -239,9 +279,10 @@ NIP, cyfry kontrolne NRB, wczytywanie pliku dłużników (BOM, komentarze,
 separatory), round-robin dłużników, działanie **bez** pliku dłużników, sumy
 kwot na `Decimal`, escaping XML, walidację XSD wszystkich wariantów
 konfiguracji, trzy pola `DodatkowyOpis` (w tym zgodność `KSeFReferenceNumber`
-z nazwą pliku) oraz unikalność numerów KSeF między uruchomieniami
+z nazwą pliku), unikalność numerów KSeF między uruchomieniami
 (rezerwacje w pliku stanu, odporność na uszkodzony plik stanu, czyszczenie
-wpisów ze starych dat).
+wpisów ze starych dat) oraz faktury korygujące (wiązanie z fakturą pierwotną
+przez `DaneFaKorygowanej`, przejęcie podmiotów, ujemne kwoty, walidacja XSD).
 
 ## Struktura wygenerowanej faktury
 
