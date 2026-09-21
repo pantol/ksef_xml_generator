@@ -150,7 +150,9 @@ wszystkie faktury dostają stałego nabywcę z `--nip-nabywcy` / `--nazwa-nabywc
 
 NIP-y są sprawdzane wzorcem `etd:TNrNIP` ze schematu (niezgodne przerywają
 generację — takie pliki i tak odrzuciłby KSeF); błędna suma kontrolna NIP
-daje tylko ostrzeżenie.
+daje tylko ostrzeżenie. Jeżeli chcesz mimo błędnych wpisów dokończyć
+generację, dodaj flagę `--ignoruj-bledne-nipy` — wpisy niezgodne z wzorcem
+zostaną pominięte z ostrzeżeniem, a skrypt wygeneruje faktury z pozostałymi.
 
 ## Podmiot3 (faktor)
 
@@ -239,6 +241,7 @@ czytelnymi fakturami FA(3) z kompletem danych, są pomijane z ostrzeżeniem.
 | `--plik-sprzedawcow PLIK` | NIP-y sprzedawców przydzielane rotacyjnie jako Podmiot1 (numer KSeF per NIP) |
 | `--nip-nabywcy` / `--nazwa-nabywcy` | Podmiot2, gdy brak pliku dłużników (`2222222222`) |
 | `--plik-dluznikow PLIK` | NIP-y dłużników przydzielane rotacyjnie jako Podmiot2 |
+| `--ignoruj-bledne-nipy` | pomijaj NIP-y niezgodne z wzorcem w plikach (zamiast przerywać generację) |
 | `--rola-podmiot3 N` / `--nip-podmiot3` / `--bez-podmiot3` | Podmiot3 (rola 1 = Faktor) |
 | `--prefiks-numeru` | prefiks P_2 (`FV/RRRRMMDD/`) |
 | `--start-numer N` / `--start-hex HEX` | początki obu liczników (1 / rezerwacja z pliku stanu) |

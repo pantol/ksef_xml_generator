@@ -126,6 +126,28 @@ class TestDluznicy(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wczytaj_dluznikow(plik)
 
+    def test_ignoruj_bledne_nipy_pomija_wpisy(self):
+        """--ignoruj-bledne-nipy: błędne NIP-y pomijane, reszta wczytana."""
+        with TemporaryDirectory() as tmp:
+            plik = Path(tmp) / "dluznicy.txt"
+            plik.write_text(
+                "5265877635;Alfa\n"
+                "0012345678\n"
+                "1234a67890;Zla Spolka\n"
+                "1111111111;Beta\n",
+                encoding="utf-8",
+            )
+            dluznicy = wczytaj_dluznikow(plik, ignoruj_bledne=True)
+        self.assertEqual([d.nip for d in dluznicy], ["5265877635", "1111111111"])
+
+    def test_ignoruj_bledne_nipy_wszystkie_bledne_nadal_przerywa(self):
+        """Gdy po pominięciu błędnych wpisów nie zostaje żaden NIP - nadal SystemExit."""
+        with TemporaryDirectory() as tmp:
+            plik = Path(tmp) / "dluznicy.txt"
+            plik.write_text("0012345678\n1234a67890\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                wczytaj_dluznikow(plik, ignoruj_bledne=True)
+
 
 def _generuj(tmp: str, **zmiany) -> tuple:
     zmiany.setdefault("plik_stanu", Path(tmp) / "stan.json")
@@ -762,6 +784,34 @@ class TestKorekty(unittest.TestCase):
             args = zbuduj_parser().parse_args(["--korekty", "katalog", *dodatkowa])
             with self.assertRaises(SystemExit):
                 konfiguracja_z_argumentow(args)
+
+    def test_ignoruj_bledne_nipy_z_cli_generuje(self):
+        """CLI: bez flagi błędny NIP z pliku przerywa, z flagą generacja przebiega."""
+        from generator_ksef import konfiguracja_z_argumentow, zbuduj_parser
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            plik = tmp_path / "dluznicy.txt"
+            plik.write_text("5265877635;Alfa\n0012345678\n", encoding="utf-8")
+            args = zbuduj_parser().parse_args([
+                "--ilosc", "3", "--plik-dluznikow", str(plik),
+                "--katalog", str(tmp_path / "wyjscie"), "--cicho",
+                "--plik-stanu", str(tmp_path / "stan.json"), "--start-hex", "50",
+            ])
+            with self.assertRaises(SystemExit):
+                konfiguracja_z_argumentow(args)
+            args = zbuduj_parser().parse_args([
+                "--ilosc", "3", "--plik-dluznikow", str(plik),
+                "--katalog", str(tmp_path / "wyjscie2"), "--cicho",
+                "--plik-stanu", str(tmp_path / "stan.json"), "--start-hex", "60",
+                "--ignoruj-bledne-nipy",
+            ])
+            cfg = konfiguracja_z_argumentow(args)
+            self.assertEqual([d.nip for d in cfg.dluznicy], ["5265877635"])
+            wynik = generuj(cfg)
+            pliki = sorted(wynik.katalog.glob("*.xml"))
+            self.assertEqual(len(pliki), 3)
+            for xml_plik in pliki:
+                self.assertIsNotNone(WZORZEC_NUMERU_KSEF.match(xml_plik.stem), xml_plik.name)
 
     def test_faktura_vat_bez_pol_korekty(self):
         with TemporaryDirectory() as tmp:

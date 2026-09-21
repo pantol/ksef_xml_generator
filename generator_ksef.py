@@ -31,6 +31,9 @@ do wrzucenia na SFTP w celu konsumpcji przez system docelowy.
 - opcjonalnie plik z NIP-ami dłużników: każda faktura dostaje jako
   nabywcę (Podmiot2) kolejny NIP z pliku (round-robin), dzięki czemu
   system docelowy dopasuje faktury do istniejących w środowisku bytów,
+- NIP-y z plików sprzedawców/dłużników są sprawdzane wzorcem schematu;
+  niezgodne wpisy przerywają generację, chyba że podano --ignoruj-bledne-nipy
+  (wtedy są pomijane z ostrzeżeniem),
 - faktury w walucie obcej (opcja --waluta): KodWaluty z kodem ISO 4217,
   KursWaluty na pozycjach oraz kwoty podatku przeliczone na PLN w polach
   P_14_xW (naliczenie podatku VAT w PLN, art. 106e ust. 11 ustawy),
@@ -304,11 +307,15 @@ class Dluznik:
 
 
 def wczytaj_dluznikow(sciezka: Path, etykieta: str = "dłużników",
-                      nazwa_domyslna: str = "Dłużnik") -> list[Dluznik]:
+                      nazwa_domyslna: str = "Dłużnik",
+                      ignoruj_bledne: bool = False) -> list[Dluznik]:
     """Format: jeden wpis na linię: NIP albo NIP;Nazwa. Puste linie i # pomijane.
 
     Ta sama funkcja wczytuje plik sprzedawców (--plik-sprzedawcow) - format
     jest identyczny, różnią się tylko etykiety w komunikatach.
+
+    Z `ignoruj_bledne=True` (--ignoruj-bledne-nipy) wpisy niezgodne z wzorcem
+    NIP schematu są pomijane z ostrzeżeniem zamiast przerywać generację.
     """
     dluznicy: list[Dluznik] = []
     bledne: list[str] = []
@@ -320,7 +327,12 @@ def wczytaj_dluznikow(sciezka: Path, etykieta: str = "dłużników",
         nip = czesci[0].replace("-", "").replace(" ", "")
         nazwa = czesci[1] if len(czesci) > 1 and czesci[1] else f"{nazwa_domyslna} NIP {nip}"
         if not nip_format_poprawny(nip):
-            bledne.append(f"  linia {nr}: '{czesci[0]}' - niezgodny z wzorcem NIP schematu FA(3)")
+            komunikat = f"linia {nr}: '{czesci[0]}' - niezgodny z wzorcem NIP schematu FA(3)"
+            if ignoruj_bledne:
+                print(f"UWAGA: pomijam błędny wpis w pliku {etykieta}: {komunikat}.",
+                      file=sys.stderr)
+                continue
+            bledne.append(f"  {komunikat}")
             continue
         if not nip_suma_kontrolna_poprawna(nip):
             print(f"UWAGA: NIP {nip} (linia {nr}) ma błędną sumę kontrolną - używam mimo to.",
@@ -421,6 +433,7 @@ class Konfiguracja:
     adres_nabywcy: str = "ul. Przykładowa 2, 00-002 Kraków"
     plik_dluznikow: Path | None = None
     dluznicy: list[Dluznik] = field(default_factory=list)
+    ignoruj_bledne_nipy: bool = False   # --ignoruj-bledne-nipy: pomijaj niepoprawne NIP-y z plików zamiast przerywać
     rola_podmiot3: int | None = 1
     nip_podmiot3: str = "3333333333"
     nazwa_podmiot3: str = "Testowy Faktor S.A."
@@ -1004,7 +1017,8 @@ def kreator() -> Konfiguracja:
         plik_sprz = _pytaj("Plik z NIP-ami sprzedawców (Enter = bez pliku, stały sprzedawca)")
     if plik_sprz:
         cfg.plik_sprzedawcow = Path(plik_sprz)
-        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
+        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca",
+                                           ignoruj_bledne=cfg.ignoruj_bledne_nipy)
         print(f"  wczytano {len(cfg.sprzedawcy)} sprzedawców - będą przypisywani rotacyjnie jako sprzedawca (Podmiot1)")
     elif not korekty:
         cfg.nip_sprzedawcy = _pytaj("NIP sprzedawcy (Podmiot1)", cfg.nip_sprzedawcy)
@@ -1013,9 +1027,14 @@ def kreator() -> Konfiguracja:
     plik = ""
     if not korekty:
         plik = _pytaj("Plik z NIP-ami dłużników (Enter = bez pliku, stały nabywca)")
+    if plik or plik_sprz:
+        cfg.ignoruj_bledne_nipy = _pytaj(
+            "Pomijać wpisy niezgodne z wzorcem NIP (zamiast przerywać)? (t/n)", "n"
+        ).lower().startswith("t")
     if plik:
         cfg.plik_dluznikow = Path(plik)
-        cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow)
+        cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow,
+                                         ignoruj_bledne=cfg.ignoruj_bledne_nipy)
         print(f"  wczytano {len(cfg.dluznicy)} dłużników - będą przypisywani rotacyjnie jako nabywca (Podmiot2)")
     elif not korekty:
         cfg.nip_nabywcy = _pytaj("NIP nabywcy (Podmiot2)", cfg.nip_nabywcy)
@@ -1073,6 +1092,10 @@ def zbuduj_parser() -> argparse.ArgumentParser:
     p.add_argument("--plik-dluznikow", type=Path, default=None,
                    help="plik tekstowy: jeden NIP (opcjonalnie ';Nazwa') na linię; "
                         "faktury dostają te NIP-y rotacyjnie jako nabywcę")
+    p.add_argument("--ignoruj-bledne-nipy", action="store_true",
+                   help="nie przerywaj generacji z powodu NIP-ów niezgodnych z wzorcem "
+                        "schematu w plikach sprzedawców/dłużników - takie wpisy są "
+                        "pomijane z ostrzeżeniem")
     p.add_argument("--rola-podmiot3", type=int, default=1, choices=sorted(ROLE_PODMIOT3),
                    help="rola Podmiot3 (domyślnie 1 = Faktor)")
     p.add_argument("--nip-podmiot3", default="3333333333")
@@ -1168,6 +1191,7 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
         nip_nabywcy=args.nip_nabywcy.strip(),
         nazwa_nabywcy=args.nazwa_nabywcy,
         plik_dluznikow=args.plik_dluznikow,
+        ignoruj_bledne_nipy=args.ignoruj_bledne_nipy,
         rola_podmiot3=None if args.bez_podmiot3 else args.rola_podmiot3,
         nip_podmiot3=args.nip_podmiot3.strip(),
         nazwa_podmiot3=args.nazwa_podmiot3,
@@ -1197,14 +1221,16 @@ def konfiguracja_z_argumentow(args: argparse.Namespace) -> Konfiguracja:
                              "dane sprzedawcy korekta przejmuje z faktury pierwotnej.")
         if not cfg.plik_sprzedawcow.exists():
             raise SystemExit(f"Plik sprzedawców nie istnieje: {cfg.plik_sprzedawcow}")
-        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca")
+        cfg.sprzedawcy = wczytaj_dluznikow(cfg.plik_sprzedawcow, "sprzedawców", "Sprzedawca",
+                                           ignoruj_bledne=cfg.ignoruj_bledne_nipy)
     if cfg.plik_dluznikow is not None:
         if cfg.katalog_korygowanych is not None:
             raise SystemExit("Opcji --korekty nie łączy się z --plik-dluznikow - "
                              "dane nabywcy korekta przejmuje z faktury pierwotnej.")
         if not cfg.plik_dluznikow.exists():
             raise SystemExit(f"Plik dłużników nie istnieje: {cfg.plik_dluznikow}")
-        cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow)
+        cfg.dluznicy = wczytaj_dluznikow(cfg.plik_dluznikow,
+                                         ignoruj_bledne=cfg.ignoruj_bledne_nipy)
     return cfg
 
 
